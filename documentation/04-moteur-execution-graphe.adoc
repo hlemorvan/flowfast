@@ -1,0 +1,180 @@
+== Moteur d'exécution du graphe
+
+C'est la partie la plus substantielle du projet. Cette section explique pourquoi une
+Celery chain classique ne suffit pas, et comment le moteur actuel fonctionne.
+
+=== Pourquoi pas une Celery chain
+
+Une `celery.chain(t1, t2, t3)` construit un *canvas* statique : la suite des tâches à
+exécuter est entièrement décidée avant que la première ne démarre. C'est exactement
+ce qu'utilisait la première version de ce projet (workflow = liste ordonnée d'étapes).
+
+Le problème : dès qu'une étape doit décider de la suite *selon son propre résultat*
+(« si le paiement échoue, notifier le support plutôt que créer le workspace »), il n'y
+a plus de canvas unique à construire à l'avance — il y en a potentiellement plusieurs,
+et le bon choix n'est connu qu'après exécution. Une chain ne peut pas exprimer ça.
+
+=== Le DSL de condition
+
+Une étape (`WorkflowStep`) est reliée à ses suivantes par des `WorkflowEdge`, chacune
+portant une condition (cf. `app/domains/workflows/schemas.py::EdgeCondition`) :
+
+[cols="1,3"]
+|===
+| Condition | Suivie si...
+
+| `{"on": "always"}`
+| ...toujours, quelle que soit l'issue de l'étape source (équivalent du
+  `trigger_rule=all_done` d'Airflow). C'est la condition générée automatiquement
+  quand un workflow ne définit aucune `edges` explicite (steps reliées linéairement).
+
+| `{"on": "success"}`
+| ...l'étape source a réussi.
+
+| `{"on": "failure"}`
+| ...l'étape source a échoué définitivement (budget de retry épuisé, ou erreur non
+  retryable).
+
+| `{"on": "result", "field": "...", "equals": ...}`
+| ...l'étape a réussi *et* `result[field] == equals`. Une étape en échec n'a pas de
+  `result` exploitable (seulement une erreur), donc cette condition ne matche jamais
+  sur un échec.
+|===
+
+L'évaluation est une fonction pure, sans aucun I/O (`app/domains/workflows/graph.py`),
+ce qui la rend trivialement testable :
+
+[source,python]
+----
+def edge_matches(condition: dict, outcome: str, result: dict | None) -> bool:
+    on = condition.get("on")
+    if on == "always":
+        return True
+    if on == "success":
+        return outcome == "success"
+    if on == "failure":
+        return outcome == "failure"
+    if on == "result":
+        return (
+            outcome == "success"
+            and isinstance(result, dict)
+            and result.get(condition.get("field")) == condition.get("equals")
+        )
+    return False
+----
+
+=== La tâche auto-dispatchante
+
+Puisqu'aucun canvas ne peut être construit à l'avance, chaque tâche se dispatche
+elle-même après avoir exécuté son connecteur :
+
+[source,python]
+----
+# app/domains/tasks/tasks.py (simplifié)
+@celery_app.task(bind=True, max_retries=5)
+def execute_workflow_step_task(self, context, workflow_id, execution_id, step_id, step_name,
+                                target_url, integration_type, config, step_execution_id):
+    record_step_start(step_execution_id, execution_id)
+    try:
+        url, body, headers = build_request(integration_type, target_url, config, workflow_id, step_name, context)
+        with httpx.Client(timeout=5.0) as client:
+            response = client.post(url, json=body, headers=headers)
+            response.raise_for_status()
+        result = _safe_json(response)
+    except RETRYABLE_EXCEPTIONS as exc:           # httpx.RequestError (réseau)
+        if self.request.retries < self.max_retries:
+            countdown = get_exponential_backoff_interval(
+                factor=1, retries=self.request.retries, maximum=60, full_jitter=True
+            )
+            raise self.retry(exc=exc, countdown=countdown) from exc
+        return _finish_and_advance(execution_id, workflow_id, step_id, step_name, context, error=str(exc))
+    except Exception as exc:                       # erreur définitive (4xx/5xx...)
+        return _finish_and_advance(execution_id, workflow_id, step_id, step_name, context, error=str(exc))
+
+    return _finish_and_advance(execution_id, workflow_id, step_id, step_name, context, result=result)
+----
+
+`_finish_and_advance` appelle `app.domains.tasks.orchestration.advance_workflow`, qui
+détermine et réserve les étapes suivantes, puis dispatche lui-même
+(`execute_workflow_step_task.apply_async(...)`) chacune des `StepDispatch` retournées.
+
+==== Retry manuel plutôt que `autoretry_for`
+
+La version initiale (chain linéaire) utilisait le décorateur `autoretry_for`, qui gère
+retry/backoff automatiquement mais **ne rend jamais le contrôle à la tâche après
+épuisement du budget** — la dernière exception se propage simplement hors de la
+tâche. Pour pouvoir prendre la branche `failure`/`always` après épuisement (au lieu de
+faire planter tout le run), il a fallu repasser à un contrôle manuel :
+`self.request.retries < self.max_retries` décide s'il faut retenter
+(`self.retry(...)`, qui lève `Retry` — capturé par le vrai worker Celery pour
+replanifier la tâche, mais pas par le mode `task_always_eager` des tests, qui n'a pas
+de boucle de retraitement) ou prendre la branche d'échec immédiatement. Le calcul du
+délai réutilise `celery.utils.time.get_exponential_backoff_interval`, la même fonction
+qu'utilisait `autoretry_for` en interne — le comportement (backoff exponentiel,
+jitter) est inchangé, seul le point de décision a changé.
+
+=== Fan-out et fan-in
+
+**Fan-out (parallélisme réel)** : si une étape a plusieurs edges sortantes qui
+matchent simultanément (par exemple deux edges `{"on": "always"}` vers deux étapes
+indépendantes), toutes sont dispatchées — exécution réellement parallèle, pas
+séquentielle.
+
+**Fan-in (convergence)** : si une étape a plusieurs parents potentiels (un point de
+convergence du graphe), elle ne doit s'exécuter **qu'une fois** par déclenchement,
+même si plusieurs branches y mènent. C'est géré par un verrou Redis :
+
+[source,python]
+----
+# app/domains/tasks/orchestration.py (simplifié)
+for edge in matching_edges:
+    claim_key = f"flowfast:exec:{execution_id}:claimed:{edge.to_step_id}"
+    claimed = sync_redis_client.set(claim_key, "1", nx=True, ex=CLAIM_TTL_SECONDS)
+    if not claimed:
+        continue   # une autre branche a déjà réservé cette étape
+    # ... construit le StepDispatch pour edge.to_step_id
+----
+
+C'est un **OR-join** : la première branche arrivée déclenche l'étape cible, les
+suivantes ne la relancent pas. Il n'y a **pas** d'attente que *tous* les parents
+arrivent (un vrai AND-join) — c'est un choix de scope assumé, détaillé au
+xref:14-choix-de-scope-et-limites.adoc[chapitre 14].
+
+=== Finalisation et statut `SKIPPED`
+
+Comment savoir qu'une exécution est terminée, sans scheduler central qui suit l'état
+de chaque branche ? Un compteur Redis (`flowfast:exec:{id}:pending`) suit le nombre de
+tâches en vol :
+
+- Initialisé au nombre d'étapes racines lors du déclenchement
+  (`services.trigger_workflow`).
+- À chaque fin d'étape, ajusté atomiquement de `(nombre de dispatches - 1)` : `-1`
+  pour l'étape qui vient de finir, `+N` pour chaque nouvelle étape dispatchée.
+- Quand il atteint `0` (vérifié via la valeur de retour de la commande `INCRBY`
+  Redis, atomique — pas de race possible sur cette détection), **plus aucune tâche
+  n'est en cours** : l'exécution est finalisée.
+
+La finalisation (`execution_tracking.finalize_execution`) fait deux choses :
+
+1. Toute `WorkflowStepExecution` encore `PENDING` passe à `SKIPPED` — sans ça, une
+   étape dont la branche n'a jamais été prise resterait `PENDING` indéfiniment, ce
+   qui serait indistinguable d'une étape simplement lente.
+2. Le statut global de la `WorkflowExecution` est calculé : `FAILED` si au moins une
+   étape a `FAILED`, `SUCCEEDED` sinon (signal global volontairement grossier — le
+   détail par étape, lui, est précis ; voir nuance au
+   xref:14-choix-de-scope-et-limites.adoc[chapitre 14]).
+
+=== Détection de cycle
+
+Un graphe avec un cycle ne terminerait jamais (le compteur ne descendrait jamais à
+zéro). C'est donc rejeté *à la création* du workflow, pas à l'exécution : un parcours
+en profondeur classique (blanc/gris/noir) sur le graphe `steps`/`edges` déclaré
+(`app/domains/workflows/schemas.py::_reject_cycles`), qui lève une erreur de
+validation Pydantic (`422`) si un cycle est détecté.
+
+=== Comportement par défaut sans edges explicites
+
+Si un `WorkflowCreate` ne fournit aucune `edges` et a plusieurs `steps`, elles sont
+reliées linéairement avec des edges `{"on": "always"}` dans l'ordre de la liste — le
+comportement de la chain historique, sans rien à configurer pour un workflow simple.
+Dès que `edges` est fourni explicitement, c'est pris tel quel, sans rien ajouter.

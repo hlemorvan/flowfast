@@ -1,0 +1,49 @@
+== Démarrage rapide
+
+=== Avec Docker (recommandé)
+
+[source,bash]
+----
+git clone <repo> && cd flowfast
+docker compose up --build
+
+# API (Swagger)     : http://localhost:8000/docs
+# Dashboard         : http://localhost:8000/ui/workflows
+# Monitoring Celery : http://localhost:5555
+----
+
+=== En local, sans Docker (`Makefile`)
+
+Crée et gère un environnement virtuel local (`.venv`) :
+
+[source,bash]
+----
+make help        # Liste toutes les cibles disponibles
+make install      # Crée .venv et installe les dépendances
+make run          # Lance l'API en local (uvicorn --reload)
+make worker       # Lance un worker Celery en local
+make test         # Exécute la suite de tests (hors tests navigateur)
+make test-browser # Tests Playwright (installe Chromium au préalable)
+make bdd          # Scénarios BDD uniquement
+make coverage     # Tests + rapport de couverture (échoue sous 90%)
+make lint         # ruff
+make typecheck    # mypy
+make migrate                     # Applique les migrations Alembic en attente
+make migrate-create m="message"  # Crée une nouvelle révision
+make build        # Construit les images Docker (api + worker)
+make up           # Démarre l'infrastructure Docker complète
+make clean        # Supprime .venv, caches et rapports de couverture
+----
+
+En local sans Docker, l'API a besoin d'un Postgres et d'un Redis accessibles (variables
+`DATABASE_URL`/`REDIS_URL`, cf. `.env.example`) — ou pointer `DATABASE_URL` vers
+SQLite pour une exploration rapide sans service externe (`make migrate` fonctionne
+sur les deux moteurs, cf. chapitre 3).
+
+=== Générer ce document en PDF
+
+[source,bash]
+----
+sudo apt update && sudo apt install ruby-asciidoctor-pdf
+cd documentation && asciidoctor-pdf master.adoc
+----

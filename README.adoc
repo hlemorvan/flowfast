@@ -12,6 +12,8 @@ FlowFast est un moteur d'exécution d'arrière-plan conçu pour interconnecter d
 
 L'application expose une API capable de recevoir des flux massifs de données (via Webhooks), de valider les charges utiles, et d'exécuter des suites d'actions complexes (notifications, requêtes API tierces, transformations de données) sans jamais bloquer ou ralentir l'utilisateur final.
 
+NOTE: Une documentation technique détaillée, chapitre par chapitre, vit dans link:documentation/master.adoc[`documentation/`] (architecture, modèle de données, moteur d'exécution du graphe, tests, Docker/CI, guide de validation, limites de scope assumées).
+
 == 1. À quoi sert ce projet ? (Cas d'usage)
 
 Dans une architecture web moderne, certaines tâches métiers sont lourdes et imprévisibles (appels d'API tierces lentes, génération de rapports, traitement de données volumineuses). Si une API classique gère ces tâches de manière synchrone, elle se sature rapidement, entraînant des lenteurs ou des pannes pour les utilisateurs.

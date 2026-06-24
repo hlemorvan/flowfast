@@ -1,0 +1,90 @@
+== Catalogue d'intégrations
+
+Avant ce catalogue, une étape n'était qu'un `POST` HTTP brut vers `target_url`, quel
+que soit le service tiers visé. `app/domains/tasks/integrations.py` introduit un
+registre de connecteurs : chaque `IntegrationType` sait construire la requête HTTP
+qui lui est propre.
+
+=== `IntegrationType` et configuration validée
+
+[source,python]
+----
+class IntegrationType(str, enum.Enum):
+    WEBHOOK = "webhook"
+    SLACK = "slack"
+    STRIPE = "stripe"
+----
+
+Chaque type a son propre schéma Pydantic de configuration
+(`app/domains/workflows/schemas.py`), validé à la création de l'étape :
+
+[cols="1,2,2"]
+|===
+| Type | Config | Comportement de validation
+
+| `webhook`
+| `{}` (aucun champ)
+| `extra="forbid"` : toute clé inattendue est rejetée (`422`).
+
+| `slack`
+| `{"channel": "#general"}` (optionnel, valeur par défaut)
+| Une étape Slack sans `channel` est acceptée — valeur par défaut appliquée.
+
+| `stripe`
+| `{"operation": "create_customer" \| "create_charge", "api_key": "..."}` (`operation` requis)
+| Une étape Stripe sans `operation` est **rejetée** (`422`) — pas de valeur par défaut
+  qui aurait un sens métier.
+|===
+
+=== Le registre de construction de requête
+
+[source,python]
+----
+def _build_webhook_request(target_url, config, workflow_id, step_name, context):
+    """Connecteur générique : POST brut, comportement historique avant le catalogue."""
+    body = {"workflow_id": workflow_id, "step": step_name, "context": context}
+    return target_url, body, {}
+
+def _build_slack_request(target_url, config, workflow_id, step_name, context):
+    """Slack Incoming Webhooks attendent {"channel": ..., "text": ...}, pas le contexte brut."""
+    channel = config.get("channel", "#general")
+    body = {"channel": channel, "text": f"[{step_name}] {context}"}
+    return target_url, body, {}
+
+def _build_stripe_request(target_url, config, workflow_id, step_name, context):
+    """L'API Stripe attend un Bearer token et sait quelle opération exécuter."""
+    body = {"operation": config["operation"], "workflow_id": workflow_id, "context": context}
+    headers = {"Authorization": f"Bearer {config.get('api_key', 'sk_test_demo_key')}"}
+    return target_url, body, headers
+
+_BUILDERS: dict[IntegrationType, _Builder] = {
+    IntegrationType.WEBHOOK: _build_webhook_request,
+    IntegrationType.SLACK: _build_slack_request,
+    IntegrationType.STRIPE: _build_stripe_request,
+}
+
+def build_request(integration_type, target_url, config, workflow_id, step_name, context):
+    """Retourne (url, json_body, headers) prêts à passer à httpx."""
+    builder = _BUILDERS[IntegrationType(integration_type)]
+    return builder(target_url, config, workflow_id, step_name, context)
+----
+
+`execute_workflow_step_task` (cf. chapitre 4) n'a besoin de connaître aucun détail
+spécifique à Slack ou Stripe : il appelle `build_request(...)`, récupère `(url, body,
+headers)`, et fait le `POST` — toute la spécificité du connecteur est isolée dans ce
+module.
+
+=== Ajouter un nouveau connecteur
+
+Limite assumée (cf. xref:14-choix-de-scope-et-limites.adoc[chapitre 14]) : ajouter un
+connecteur demande du code, pas de la configuration — il n'y a pas de système de
+plugin dynamique. Concrètement :
+
+1. Ajouter la valeur à `IntegrationType`.
+2. Définir un schéma Pydantic de configuration dans `schemas.py` et l'enregistrer
+   dans `_CONFIG_SCHEMAS`.
+3. Écrire une fonction `_build_xxx_request` dans `integrations.py` et l'enregistrer
+   dans `_BUILDERS`.
+
+Aucune autre couche (modèle, moteur d'exécution, API) n'a besoin d'être modifiée —
+c'est précisément le but du registre.

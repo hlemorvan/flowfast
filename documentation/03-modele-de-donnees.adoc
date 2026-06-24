@@ -1,0 +1,179 @@
+== Modèle de données
+
+=== Vue d'ensemble
+
+[source,text]
+----
+Workflow (1) ──── (N) WorkflowStep ──── (N) WorkflowEdge (N) ──── (1) WorkflowStep
+   │                                       (from_step_id / to_step_id)
+   │
+   └──── (N) WorkflowExecution ──── (N) WorkflowStepExecution
+                                        (snapshot d'une WorkflowStep à un instant donné)
+----
+
+Un `Workflow` est un graphe orienté (DAG), pas une simple liste ordonnée : ses
+`WorkflowStep` sont reliées entre elles par des `WorkflowEdge`, chacune portant une
+condition. Une `WorkflowExecution` est un déclenchement de ce graphe ; chacune de ses
+`WorkflowStepExecution` trace l'exécution réelle (ou l'absence d'exécution —
+`skipped`) d'une étape donnée pour ce déclenchement précis.
+
+=== `Workflow`
+
+[source,python]
+----
+class Workflow(Base):
+    __tablename__ = "workflows"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(nullable=False)
+    is_active: Mapped[bool] = mapped_column(default=True)
+
+    steps: Mapped[list["WorkflowStep"]] = relationship(
+        back_populates="workflow", order_by="WorkflowStep.position",
+        cascade="all, delete-orphan", lazy="selectin",
+    )
+    edges: Mapped[list["WorkflowEdge"]] = relationship(
+        back_populates="workflow", cascade="all, delete-orphan", lazy="selectin",
+    )
+----
+
+`lazy="selectin"` sur `steps`/`edges` : ces collections sont toujours chargées avec
+le workflow (une requête `SELECT ... IN (...)` supplémentaire, automatique). Sans ça,
+l'accès par défaut (`lazy="select"`, paresseux) déclencherait un appel SQL synchrone
+implicite au premier accès — interdit en SQLAlchemy async (lève
+`MissingGreenlet`). C'est un piège rencontré deux fois pendant le développement (sur
+`steps` puis sur `edges` lors de l'ajout du graphe) : une collection jamais
+« touchée » avant un `flush()` doit être explicitement initialisée
+(`workflow.edges = []`) avant, sous peine du même crash au premier accès après le
+flush. Voir `app/domains/workflows/services.py::create_workflow`.
+
+=== `WorkflowStep`
+
+[source,python]
+----
+class WorkflowStep(Base):
+    __tablename__ = "workflow_steps"
+    __table_args__ = (UniqueConstraint("workflow_id", "key", name="uq_workflow_steps_workflow_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"), nullable=False)
+    key: Mapped[str] = mapped_column(nullable=False)          # identifiant stable, référencé par les edges
+    name: Mapped[str] = mapped_column(nullable=False)
+    target_url: Mapped[str] = mapped_column(nullable=False)
+    position: Mapped[int] = mapped_column(nullable=False)      # ordre d'affichage uniquement
+    integration_type: Mapped[IntegrationType] = mapped_column(...)
+    config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+----
+
+`key` existe spécifiquement pour que les `WorkflowEdge` aient une référence stable
+indépendante de l'ordre d'insertion. `position` reste pour l'affichage (liste des
+étapes dans l'ordre de création), mais n'a **plus aucune incidence sur l'exécution** —
+c'est le graphe (les edges, à partir des étapes racines) qui détermine l'ordre réel.
+Ce découplage n'existait pas dans la première version (avant le graphe), où `position`
+servait à la fois d'affichage et d'ordre d'exécution implicite d'une chaîne linéaire.
+
+`integration_type`/`config` déterminent quel connecteur exécute l'étape — voir
+xref:05-catalogue-integrations.adoc[chapitre 5].
+
+=== `WorkflowEdge`
+
+[source,python]
+----
+class WorkflowEdge(Base):
+    __tablename__ = "workflow_edges"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"), nullable=False)
+    from_step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"), nullable=False)
+    to_step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"), nullable=False)
+    condition: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+    from_step: Mapped["WorkflowStep"] = relationship(foreign_keys=[from_step_id], lazy="selectin")
+    to_step: Mapped["WorkflowStep"] = relationship(foreign_keys=[to_step_id], lazy="selectin")
+----
+
+`condition` est un petit DSL stocké en JSON (validé côté Pydantic, cf. chapitre 4) :
+`{"on": "success"}`, `{"on": "failure"}`, `{"on": "always"}`, ou
+`{"on": "result", "field": "...", "equals": ...}`. Deux relations distinctes
+(`from_step`/`to_step`) vers la même table `workflow_steps`, nécessitant
+`foreign_keys=[...]` explicite pour lever l'ambiguïté (SQLAlchemy ne peut pas deviner
+laquelle des deux FK utiliser sans cette précision).
+
+=== `ExecutionStatus`
+
+[source,python]
+----
+class ExecutionStatus(str, enum.Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"   # une étape jamais atteinte (branche non empruntée)
+----
+
+Stocké en `VARCHAR(20)` (`native_enum=False`), **sans contrainte CHECK en base** —
+vérifié empiriquement (`\d workflow_step_executions` sur la Postgres réelle ne montre
+aucune contrainte) avant d'ajouter `SKIPPED` : ajouter une valeur à l'enum Python n'a
+donc nécessité aucune migration de schéma, juste l'ajout du membre. `SKIPPED` ne
+s'applique qu'à `WorkflowStepExecution` (une `WorkflowExecution` entière n'est jamais
+« skipped », seulement `succeeded`/`failed`).
+
+=== `WorkflowExecution` et `WorkflowStepExecution`
+
+[source,python]
+----
+class WorkflowExecution(Base):
+    __tablename__ = "workflow_executions"
+    id: Mapped[uuid.UUID] = mapped_column(..., default=uuid.uuid4)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"))
+    status: Mapped[ExecutionStatus] = mapped_column(..., default=ExecutionStatus.PENDING)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    step_executions: Mapped[list["WorkflowStepExecution"]] = relationship(..., lazy="selectin")
+
+class WorkflowStepExecution(Base):
+    __tablename__ = "workflow_step_executions"
+    id: Mapped[uuid.UUID] = mapped_column(..., default=uuid.uuid4)
+    execution_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_executions.id"))
+    step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"))
+    key: Mapped[str]; name: Mapped[str]; position: Mapped[int]   # dénormalisés (snapshot)
+    status: Mapped[ExecutionStatus] = mapped_column(..., default=ExecutionStatus.PENDING)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None]; finished_at: Mapped[datetime | None]
+----
+
+`WorkflowExecution` n'a **pas** de colonne `task_id` — il y en avait une dans la
+première version (un seul `task_id` Celery représentant toute la chaîne), supprimée
+quand le moteur est passé à un graphe : il peut démarrer plusieurs étapes racines en
+parallèle et en dispatcher d'autres dynamiquement, donc il n'existe plus « une » tâche
+terminale unique. L'identifiant public d'une exécution est `WorkflowExecution.id`.
+
+`key`/`name`/`position` sont dénormalisés sur `WorkflowStepExecution` (copiés depuis
+la `WorkflowStep` au moment du déclenchement) pour que l'historique reste lisible même
+si l'étape source était modifiée ou supprimée plus tard (scénario hypothétique : il
+n'existe aujourd'hui aucun endpoint de modification/suppression d'étape, mais le
+choix de dénormaliser est délibéré, pas accidentel).
+
+=== Historique des migrations
+
+[cols="1,3"]
+|===
+| Révision | Contenu
+
+| `5b7f39851b8c` | Schéma initial : `workflows` (une URL unique par workflow).
+| `d64d90eb0c5f` | Introduction de `workflow_steps` (liste ordonnée, `position` unique par workflow).
+| `7a4840aff56f` | `workflow_executions` / `workflow_step_executions` (persistance de l'historique).
+| `755131122fe6` | `integration_type` + `config` sur `workflow_steps` (catalogue de connecteurs).
+| `86749c51a007` | Graphe : table `workflow_edges`, colonne `key` sur les steps/step_executions
+  (avec backfill `step_<position>` pour les lignes existantes), suppression de `task_id`.
+|===
+
+Deux problèmes de portabilité réels ont été trouvés et corrigés en cours de route
+(voir aussi xref:10-docker-et-deploiement.adoc[chapitre 10]) :
+
+- `server_default=sa.text('now()')` (Postgres uniquement) → remplacé par
+  `CURRENT_TIMESTAMP` (ANSI SQL, portable).
+- `ALTER COLUMN ... SET NOT NULL` et `DROP/ADD CONSTRAINT` ne sont pas supportés
+  nativement par SQLite → migration `86749c51a007` réécrite avec
+  `op.batch_alter_table(...)`, qui recrée la table sous le capot sur SQLite (no-op
+  sur Postgres, qui supporte ces opérations directement).

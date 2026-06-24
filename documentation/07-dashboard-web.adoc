@@ -1,0 +1,73 @@
+== Dashboard web
+
+Un dashboard HTML minimal, accessible sur `/ui` (l'URL racine `/` y redirige), pour
+ne pas dépendre exclusivement de `curl`/Swagger pour faire une démo visuelle.
+
+=== Choix techniques
+
+- **Server-rendered, Jinja2** (`app/templates/`) : pas de framework JS, pas de build
+  step. Trois templates (`base.html`, `workflows_list.html`, `workflow_detail.html`).
+- **Un seul petit script JS inline** (`workflows_list.html`) : `addStepRow()` clone la
+  première ligne du formulaire de création d'étape et réinitialise ses valeurs (y
+  compris le connecteur, remis à `webhook` plutôt que de garder celui de la ligne
+  copiée).
+- **Réutilise exactement les mêmes fonctions du module `services`** que l'API JSON —
+  aucune logique métier dupliquée entre `/api/v1` et `/ui`.
+
+=== Pas d'authentification — volontairement
+
+`app/web/routes.py` n'a **aucune** dépendance d'authentification, contrairement à
+`/api/v1` (`verify_api_key`). C'est documenté explicitement en tête de fichier :
+
+[source,python]
+----
+"""Dashboard HTML minimal (server-rendered, sans JS framework) : lister/créer des
+workflows, les déclencher, consulter leur historique d'exécution.
+
+Volontairement séparé de app.domains.workflows.routes (l'API JSON) : pas
+d'authentification ici (verify_api_key ne s'applique qu'à /api/v1), ce dashboard
+n'est donc pas destiné à être exposé publiquement en l'état - c'est une vitrine de
+démo, pas un panneau d'administration en prod.
+"""
+----
+
+=== Ce que le formulaire de création peut faire — et ne peut pas faire
+
+Le formulaire (`workflows_list.html`) crée un workflow avec un nombre variable
+d'étapes (nom, URL, connecteur, config JSON libre), mais **ne permet pas de définir
+des `edges`/conditions personnalisées** — seulement la chaîne linéaire par défaut (cf.
+chapitre 4). La clé (`key`) de chaque étape est générée côté serveur
+(`f"step_{index}"`, voir `app/web/routes.py::ui_create_workflow`) puisqu'elle n'a pas
+besoin d'être saisie pour ce cas d'usage.
+
+Pour un branchement conditionnel, il faut passer par l'API JSON directement (chapitre
+6) — un gap honnête entre ce que l'API permet et ce que l'UI expose, listé au
+xref:14-choix-de-scope-et-limites.adoc[chapitre 14].
+
+=== Page de détail
+
+`workflow_detail.html` affiche :
+
+- la liste des étapes (clé, nom, connecteur, URL, config) ;
+- le **graphe** : chaque edge avec ses étapes source/cible (par `key`, pas par UUID)
+  et sa condition ;
+- un formulaire de déclenchement (`event_type` + `data` JSON) ;
+- l'historique d'exécution : statut global, identifiant, et le statut de chaque étape
+  (badges colorés, y compris `skipped` — gris) avec l'erreur en infobulle (`title`) le
+  cas échéant.
+
+=== Routes
+
+[cols="1,2,3"]
+|===
+| Méthode | Chemin | Rôle
+
+| `GET` | `/ui/workflows` | Liste + formulaire de création.
+| `POST` | `/ui/workflows` | Crée le workflow depuis le formulaire, redirige (`303`) vers le détail.
+| `GET` | `/ui/workflows/{id}` | Détail (steps, edges, formulaire de déclenchement, historique).
+| `POST` | `/ui/workflows/{id}/trigger` | Déclenche, redirige vers le détail.
+|===
+
+Les erreurs (config invalide, workflow introuvable, workflow inactif...) redirigent
+avec `?error=...` plutôt que de renvoyer un code d'erreur brut : le bandeau d'erreur
+est affiché sur la page de destination (`base.html` / `.error`).

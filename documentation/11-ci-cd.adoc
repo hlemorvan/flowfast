@@ -1,0 +1,62 @@
+== Intégration continue
+
+Pipeline GitHub Actions (`.github/workflows/ci.yml`), déclenché sur chaque push/PR
+vers `main`, avec deux jobs indépendants.
+
+=== Job `lint-typecheck-test`
+
+[source,yaml]
+----
+- name: Lint (ruff)
+  run: ruff check app tests migrations
+
+- name: Typecheck (mypy)
+  run: mypy app
+
+- name: Tests + couverture (échoue sous 90%)
+  run: |
+    pytest -v --cov=app --cov-report=term-missing --cov-fail-under=90
+
+- name: Vérifie que les migrations Alembic s'appliquent proprement
+  env:
+    DATABASE_URL: "sqlite+aiosqlite:///ci_migration_check.db"
+  run: |
+    alembic upgrade head
+    alembic downgrade base
+----
+
+Le `pytest` de ce job exclut automatiquement les tests marqués `browser`
+(`addopts = "-m 'not browser'"` dans `pyproject.toml`) — voir chapitre 9 pour le
+pourquoi. La vérification des migrations rejoue *upgrade puis downgrade* sur une
+base SQLite jetable : c'est exactement ce qui a permis de détecter, pendant le
+développement, qu'une migration utilisait une syntaxe Postgres-only et qu'une autre
+utilisait des opérations `ALTER` non supportées par SQLite (cf. chapitre 3 et 10) —
+corrigées avant que ce garde-fou n'existe en CI, mais représentatif du genre de
+régression qu'il est censé attraper désormais.
+
+=== Job `browser-tests`
+
+[source,yaml]
+----
+browser-tests:
+  runs-on: ubuntu-latest
+  steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with: {python-version: "3.11"}
+    - run: pip install -r requirements.txt
+    - run: playwright install --with-deps chromium
+    - run: pytest -v -m browser tests/test_ui_browser.py
+----
+
+Job séparé et non bloquant : l'installation du navigateur (et ses dépendances
+système, `--with-deps`) a un coût qu'on isole plutôt que d'alourdir le job principal,
+et — point structurel, pas seulement de style — pytest-playwright et pytest-asyncio
+ne peuvent pas cohabiter dans une même session pytest (chapitre 9).
+
+=== Ce que la CI ne couvre pas
+
+Elle s'exécute sur GitHub Actions, pas sur la stack Docker complète
+(Postgres/Redis/Celery réels) — c'est `make coverage` sur SQLite/mocks. La validation
+contre la vraie stack (chapitre 10) reste une étape manuelle avant de considérer une
+fonctionnalité terminée ; ce n'est pas automatisé dans ce pipeline.

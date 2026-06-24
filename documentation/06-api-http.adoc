@@ -1,0 +1,117 @@
+== API HTTP
+
+Tous les endpoints vivent sous `/api/v1/workflows` (préfixe configurable via
+`API_V1_STR`), définis dans `app/domains/workflows/routes.py`. Documentation
+interactive Swagger disponible sur `/docs` une fois l'application démarrée.
+
+=== Authentification
+
+Chaque endpoint du domaine `workflows` exige un en-tête `X-API-Key` valide
+(`app/core/security.py`) :
+
+[source,python]
+----
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+async def verify_api_key(api_key: str | None = Depends(_api_key_header)) -> None:
+    if not api_key or api_key != settings.API_KEY:
+        raise HTTPException(status_code=401, detail="Clé API invalide ou manquante")
+----
+
+La clé attendue est configurée via la variable d'environnement `API_KEY` (valeur par
+défaut `dev-secret-key` en local/démo). Une clé absente ou invalide renvoie `401`.
+
+=== Endpoints
+
+[cols="1,2,3"]
+|===
+| Méthode | Chemin | Rôle
+
+| `POST` | `/workflows`
+| Crée un workflow (steps + edges, cf. chapitres 3 et 4). `201` avec le workflow créé.
+
+| `GET` | `/workflows`
+| Liste tous les workflows.
+
+| `GET` | `/workflows/{id}`
+| Détail d'un workflow (steps, edges). `404` si non trouvé.
+
+| `GET` | `/workflows/{id}/executions`
+| Historique d'exécution (plus récent en premier), avec le détail par étape. `404` si
+  le workflow n'existe pas.
+
+| `POST` | `/workflows/{id}/trigger`
+| Déclenche le graphe. `202` immédiat avec `execution_id`. `404` si le workflow
+  n'existe pas, `409` s'il est désactivé ou n'a aucune étape racine.
+|===
+
+=== Créer un workflow
+
+[source,bash]
+----
+curl -X POST 'http://localhost:8000/api/v1/workflows' \
+  -H 'X-API-Key: dev-secret-key' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "name": "Onboarding SaaS",
+  "steps": [
+    {"key": "charge", "name": "Charger la carte", "target_url": "https://api.stripe.com/v1/customers",
+     "integration_type": "stripe", "config": {"operation": "create_customer"}},
+    {"key": "workspace", "name": "Créer workspace", "target_url": "https://internal.flowfast.io/workspaces"},
+    {"key": "notify_failure", "name": "Notifier le support", "target_url": "https://hooks.slack.com/services/...",
+     "integration_type": "slack", "config": {"channel": "#paiements-echoues"}}
+  ],
+  "edges": [
+    {"from_step": "charge", "to_step": "workspace", "condition": {"on": "success"}},
+    {"from_step": "charge", "to_step": "notify_failure", "condition": {"on": "failure"}}
+  ]
+}'
+----
+
+`edges` est optionnel : omis (avec plusieurs `steps`), les étapes sont reliées
+linéairement (cf. chapitre 4). La réponse `201` renvoie le workflow créé, avec ses
+`steps` et `edges` (chaque edge référence les `key` des steps, pas leurs UUID internes
+— plus lisible côté client).
+
+=== Déclencher un workflow
+
+[source,bash]
+----
+curl -X POST 'http://localhost:8000/api/v1/workflows/<id>/trigger' \
+  -H 'X-API-Key: dev-secret-key' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: usr_2026_99x-signup' \
+  -d '{"event_type": "user_signup", "data": {"user_id": "usr_2026_99x", "plan": "premium"}}'
+----
+
+Réponse immédiate (`202`) :
+
+[source,json]
+----
+{"status": "En cours de traitement", "execution_id": "d3b07384-d113-4956-a5db-c38a39c9f0c2"}
+----
+
+`execution_id`, pas un `task_id` Celery : depuis l'introduction du graphe, une
+exécution peut démarrer plusieurs étapes racines en parallèle et en dispatcher
+d'autres dynamiquement — il n'y a plus de tâche terminale unique qui représenterait
+toute l'exécution. Le suivi se fait via `GET /workflows/{id}/executions`.
+
+=== Idempotence
+
+L'en-tête `Idempotency-Key` est optionnel. Sa déduplication repose sur
+`SET ... NX EX` Redis :
+
+[source,python]
+----
+redis_key = f"idempotency:{workflow_id}:{idempotency_key}"
+claimed = await redis_client.set(redis_key, "pending", nx=True, ex=IDEMPOTENCY_TTL_SECONDS)
+if not claimed:
+    existing_execution_id = await redis_client.get(redis_key)
+    if existing_execution_id and existing_execution_id != "pending":
+        return existing_execution_id
+----
+
+La première requête avec une clé donnée réserve immédiatement la clé (valeur
+`"pending"`), déclenche l'exécution, puis remplace cette valeur par le véritable
+`execution_id`. Un replay pendant la fenêtre de 24h (`IDEMPOTENCY_TTL_SECONDS`)
+renvoie ce même `execution_id` sans rien redéclencher.

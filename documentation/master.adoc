@@ -1,0 +1,49 @@
+= FlowFast — Documentation Technique
+Hervé LE MORVAN <hlemorvan@gmail.com>
+:revdate: Juin 2026
+:toc: left
+:toclevels: 3
+:icons: font
+:source-highlighter: coderay
+:sectnums:
+:sectnumlevels: 3
+:experimental:
+
+FlowFast est un moteur d'automatisation de workflows déclenchés par webhook — à l'image
+d'un Zapier ou d'un Make auto-hébergé — construit comme démonstration de compétences
+techniques (FastAPI async, Celery, graphe d'exécution dynamique, Postgres/Redis, Docker,
+tests). Ce document décrit en détail l'architecture, les choix techniques et leurs
+justifications, et la manière dont chaque composant fonctionne.
+
+Chaque chapitre est un fichier AsciiDoc autonome dans ce dossier (`documentation/`),
+numéroté dans l'ordre de lecture recommandé et inclus ci-dessous.
+
+include::00-introduction.adoc[]
+
+include::01-architecture.adoc[]
+
+include::02-structure-projet.adoc[]
+
+include::03-modele-de-donnees.adoc[]
+
+include::04-moteur-execution-graphe.adoc[]
+
+include::05-catalogue-integrations.adoc[]
+
+include::06-api-http.adoc[]
+
+include::07-dashboard-web.adoc[]
+
+include::08-persistance-observabilite.adoc[]
+
+include::09-strategie-de-test.adoc[]
+
+include::10-docker-et-deploiement.adoc[]
+
+include::11-ci-cd.adoc[]
+
+include::12-demarrage-rapide.adoc[]
+
+include::13-guide-de-validation.adoc[]
+
+include::14-choix-de-scope-et-limites.adoc[]

@@ -1,0 +1,96 @@
+== Architecture technique et flux de données
+
+=== Composants
+
+L'application repose sur quatre composants conteneurisés (cf.
+xref:10-docker-et-deploiement.adoc[chapitre 10]) :
+
+[cols="1,3"]
+|===
+| Composant | Rôle
+
+| **FastAPI** (couche API)
+| Serveur ASGI asynchrone : ingestion des événements webhook, CRUD des workflows,
+  dashboard HTML. Ne fait jamais d'appel HTTP sortant lui-même — il valide, persiste,
+  et dispatche.
+
+| **PostgreSQL** (stockage)
+| Base relationnelle persistante. Accès asynchrone via `asyncpg` côté API,
+  synchrone via `psycopg2` côté worker (cf. xref:08-persistance-observabilite.adoc[chapitre 8]).
+
+| **Redis** (broker + coordination)
+| Deux rôles distincts : broker de messages pour Celery (API ↔ workers), et structure
+  de coordination du graphe d'exécution (verrous de dédoublonnage, compteur de tâches
+  en vol — cf. xref:04-moteur-execution-graphe.adoc[chapitre 4]). Aussi utilisé pour la
+  déduplication d'idempotence des requêtes HTTP.
+
+| **Celery** (couche worker)
+| Pool de workers qui exécutent les étapes des workflows : appel HTTP vers le
+  connecteur cible, retry/backoff individuel, puis détermination et dispatch des
+  étapes suivantes selon le graphe.
+|===
+
+=== Flux de données : du webhook à l'exécution
+
+[source]
+----
+Client                FastAPI                 PostgreSQL          Redis            Celery Worker
+  |                      |                          |                |                  |
+  |--- POST /trigger --->|                          |                |                  |
+  |                      |--- valide (Pydantic) --->|                |                  |
+  |                      |--- charge le workflow --->|                |                  |
+  |                      |--- crée WorkflowExecution +                |                  |
+  |                      |    WorkflowStepExecution (PENDING) ------->|                  |
+  |                      |--- commit (visible par le worker) -------->|                  |
+  |                      |--- initialise le compteur ---------------->|                  |
+  |                      |--- dispatch les étapes racines ----------->|----------------->|
+  |<--- 202 Accepted ----|                          |                |                  |
+  |     {execution_id}   |                          |                |                  |
+  |                                                                   |    exécute l'étape
+  |                                                                   |    (connecteur HTTP)
+  |                                                                   |<-- enregistre le
+  |                                                                   |    résultat (DB sync)
+  |                                                                   |--- évalue les edges
+  |                                                                   |    sortantes, réserve
+  |                                                                   |    (Redis) et dispatche
+  |                                                                   |    les étapes suivantes
+  |                                                                   |    -------------->|
+  |                                                                                  (boucle jusqu'à
+  |                                                                                   ce que le compteur
+  |                                                                                   atteigne 0)
+----
+
+Points clés de ce flux :
+
+1. **L'API ne fait jamais d'appel HTTP métier.** Elle valide, persiste l'état
+   `PENDING` de l'exécution et de chaque étape, puis dispatche les étapes racines
+   du graphe (celles sans edge entrante) et répond immédiatement.
+2. **Le commit avant dispatch est délibéré.** Le worker lit/écrit via une connexion
+   DB *synchrone* séparée de celle de l'API (asynchrone) — voir
+   xref:08-persistance-observabilite.adoc[chapitre 8]. Si l'API ne committait pas
+   avant de dispatcher, le worker pourrait démarrer (notamment en mode
+   `task_always_eager`, où le dispatch est synchrone) avant que les lignes
+   `WorkflowStepExecution` ne soient visibles depuis sa propre connexion.
+3. **Chaque étape se dispatche elle-même.** Ce n'est pas une chaîne Celery statique :
+   après avoir exécuté son connecteur, chaque tâche détermine dynamiquement la suite
+   en fonction du résultat. Voir le détail au
+   xref:04-moteur-execution-graphe.adoc[chapitre 4].
+
+=== Pourquoi ces choix techniques
+
+- **FastAPI + SQLAlchemy 2.0 async** plutôt qu'une stack synchrone (Flask/Django
+  classique) : l'API ne fait jamais d'attente bloquante, donc elle peut absorber un
+  pic de webhooks sans dégrader le temps de réponse, même si la base de données est
+  momentanément lente.
+- **Celery plutôt qu'un simple `BackgroundTasks` FastAPI** : `BackgroundTasks`
+  s'exécute dans le même processus que l'API (un crash du worker plante l'API, pas
+  de retry, pas de distribution sur plusieurs machines). Celery découple complètement
+  l'exécution, avec retry/backoff et scalabilité horizontale du nombre de workers.
+- **Redis comme broker plutôt que RabbitMQ** : suffisant pour ce volume, et permet de
+  réutiliser le même serveur pour la coordination applicative (idempotence, claims du
+  graphe) sans composant supplémentaire.
+- **PostgreSQL plutôt que MySQL/SQLite en production** : types `JSON`/`UUID` natifs
+  utilisés massivement par le modèle de données (cf.
+  xref:03-modele-de-donnees.adoc[chapitre 3]). SQLite reste utilisé en local/CI pour
+  sa simplicité (pas de service à démarrer), et les migrations sont testées sur les
+  deux moteurs (cf. xref:10-docker-et-deploiement.adoc[chapitre 10]).

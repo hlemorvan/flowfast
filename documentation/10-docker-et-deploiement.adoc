@@ -1,0 +1,125 @@
+== Docker et déploiement
+
+=== Image (`Dockerfile`)
+
+Build multi-stage : un stage `builder` installe les dépendances Python, un stage
+`runtime` (plus léger, sans `gcc`/`build-essential`) copie le résultat.
+
+[source,dockerfile]
+----
+FROM python:3.11-slim as builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends gcc build-essential \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+FROM python:3.11-slim as runtime
+WORKDIR /app
+# Installation sous /usr/local (lisible par tout utilisateur), pas /root/.local :
+# le worker Celery tourne avec --uid=nobody, qui n'a pas accès à /root (mode 700).
+COPY --from=builder /usr/local /usr/local
+COPY . .
+ENV PYTHONPATH=/app
+EXPOSE 8000
+----
+
+Le commentaire sur `/usr/local` documente un vrai bug trouvé en validant contre la
+stack réelle (pas seulement en local) : la première version utilisait
+`pip install --user`, qui installe sous `/root/.local` — répertoire dont `/root`
+(mode `700`) est illisible par tout utilisateur non-root. Le worker, lancé avec
+`--uid=nobody` pour ne pas tourner en root, plantait donc systématiquement au
+démarrage (`ModuleNotFoundError: celery.apps.worker`) sans que rien dans les tests
+locaux (SQLite, mocks) ne puisse le révéler.
+
+=== Orchestration (`docker-compose.yml`)
+
+[source,yaml]
+----
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment: {POSTGRES_USER: flowfast, POSTGRES_PASSWORD: secret_password, POSTGRES_DB: flowfast_db}
+    ports: ["5434:5432"]
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowfast -d flowfast_db"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  api:
+    build: .
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    ports: ["8000:8000"]
+    volumes: [".:/app"]
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flowfast:secret_password@postgres/flowfast_db
+      - REDIS_URL=redis://redis:6379/0
+      - API_KEY=${API_KEY:-dev-secret-key}
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+
+  worker:
+    build: .
+    command: celery -A app.workers.celery_app worker --loglevel=info --uid=nobody
+    volumes: [".:/app"]
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flowfast:secret_password@postgres/flowfast_db
+      - REDIS_URL=redis://redis:6379/0
+    depends_on: [redis]
+
+  dashboard:        # Flower : supervision Celery
+    image: mher/flower
+    ports: ["5555:5555"]
+    environment: [CELERY_BROKER_URL=redis://redis:6379/0]
+    depends_on: [redis]
+
+volumes:
+  postgres_data:
+----
+
+Le `healthcheck` Postgres + `depends_on: condition: service_healthy` sur le service
+`api` corrige un second bug réel trouvé en validation : sans ça, sur un volume
+Postgres « froid » (premier démarrage), `alembic upgrade head` démarrait avant que
+Postgres n'accepte vraiment des connexions (race de démarrage), provoquant un échec
+intermittent au tout premier `docker compose up`.
+
+Les volumes `.:/app` synchronisent le code local avec les conteneurs `api`/`worker` :
+modifier un fichier Python ou un template Jinja2 est immédiatement visible sans
+reconstruire l'image — seul un changement de `requirements.txt` nécessite un
+`docker compose build`.
+
+=== Migrations en conteneur
+
+Le service `api` exécute `alembic upgrade head` avant `uvicorn` (voir `command`
+ci-dessus) — le schéma n'est jamais créé via `Base.metadata.create_all()` en
+production/démo, uniquement via les migrations versionnées (cf.
+xref:03-modele-de-donnees.adoc[chapitre 3]).
+
+=== Démarrer
+
+[source,bash]
+----
+docker compose up --build
+# API (Swagger)         : http://localhost:8000/docs
+# Dashboard              : http://localhost:8000/ui/workflows
+# Monitoring Celery      : http://localhost:5555
+----
+
+=== Méthode de validation utilisée pendant le développement
+
+Chaque fonctionnalité a été validée contre cette stack réelle (pas seulement
+`make test` en SQLite) avant d'être considérée terminée — c'est ce qui a permis de
+trouver les deux bugs ci-dessus, ainsi qu'un bug de migration spécifique à SQLite
+(`server_default=sa.text('now()')`, syntaxe Postgres uniquement) et le piège de
+couverture greenlet (chapitre 9). Pour simuler un service tiers contrôlable
+(succès/échec) sans dépendance externe réelle, un conteneur jetable exécutant un
+serveur HTTP minimal (`http.server` standard) a été ajouté ponctuellement sur le
+réseau `flowfast_default`, avec un chemin dédié renvoyant une erreur (`/fail`) pour
+forcer et observer la branche d'échec du graphe.

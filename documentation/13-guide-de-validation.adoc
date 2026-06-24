@@ -1,0 +1,101 @@
+== Guide de validation de bout en bout
+
+Marche à suivre pour valider l'intégration complète, de l'ingestion HTTP au
+traitement par les workers — le scénario d'onboarding SaaS avec branchement sur
+échec de paiement (chapitres 0 et 4).
+
+=== Étape 1 — Créer le workflow
+
+[source,bash]
+----
+curl -X POST 'http://localhost:8000/api/v1/workflows' \
+  -H 'X-API-Key: dev-secret-key' -H 'Content-Type: application/json' \
+  -d '{
+  "name": "Onboarding SaaS",
+  "steps": [
+    {"key": "charge", "name": "Créer client Stripe", "target_url": "https://api.tierce-party.com/stripe-webhook",
+     "integration_type": "stripe", "config": {"operation": "create_customer"}},
+    {"key": "workspace", "name": "Créer workspace", "target_url": "https://api.tierce-party.com/workspace-webhook"},
+    {"key": "notify_failure", "name": "Notifier Slack", "target_url": "https://api.tierce-party.com/slack-webhook",
+     "integration_type": "slack", "config": {"channel": "#alerts"}}
+  ],
+  "edges": [
+    {"from_step": "charge", "to_step": "workspace", "condition": {"on": "success"}},
+    {"from_step": "charge", "to_step": "notify_failure", "condition": {"on": "failure"}}
+  ]
+}'
+----
+
+La réponse `201` renvoie l'objet créé (steps + edges), dont l'identifiant (`id`,
+UUID) sert à l'étape suivante.
+
+=== Étape 2 — Déclencher l'événement
+
+[source,bash]
+----
+curl -X POST 'http://localhost:8000/api/v1/workflows/<id-étape-1>/trigger' \
+  -H 'X-API-Key: dev-secret-key' -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: usr_2026_99x-signup' \
+  -d '{"event_type": "user_signup", "data": {"user_id": "usr_2026_99x", "plan": "premium"}}'
+----
+
+Réponse immédiate :
+
+[source,json]
+----
+{"status": "En cours de traitement", "execution_id": "d3b07384-d113-4956-a5db-c38a39c9f0c2"}
+----
+
+=== Étape 3 — Observer le traitement de fond
+
+Deux canaux :
+
+. **Flower** (`http://localhost:5555`) : métriques d'exécution en temps réel,
+  transition de chaque tâche vers `SUCCESS`/`FAILURE`.
+. **Logs du worker** :
++
+[source,bash]
+----
+docker compose logs worker
+----
++
+[source,text]
+----
+worker-1  | Task ...execute_workflow_step_task[a1b2...] received
+worker-1  | Task ...execute_workflow_step_task[a1b2...] succeeded in 0.43s: {...}
+worker-1  | Task ...execute_workflow_step_task[c3d4...] received   <- dispatchée par a1b2
+worker-1  | Task ...execute_workflow_step_task[c3d4...] succeeded in 0.36s: {...}
+----
+
+=== Étape 4 — Consulter le résultat détaillé
+
+[source,bash]
+----
+curl 'http://localhost:8000/api/v1/workflows/<id-étape-1>/executions' -H 'X-API-Key: dev-secret-key'
+----
+
+Renvoie le statut global et, pour chaque étape, son statut (`succeeded`/`failed`/
+`skipped`), son résultat ou son erreur, et ses horodatages.
+
+=== Valider la résilience (retry)
+
+Configurez une étape dont le `target_url` pointe vers un domaine volontairement
+inaccessible. Les logs du worker montrent les tentatives successives avec backoff
+exponentiel (~2s, 4s, 8s...) **sur cette seule étape** — les étapes précédentes,
+déjà exécutées avec succès, ne sont jamais rejouées.
+
+=== Valider le branchement
+
+Configurez un workflow avec une edge `{"on": "failure"}` depuis une étape dont le
+`target_url` répond délibérément en 4xx/5xx (budget de retry épuisé, ou erreur non
+retryable comme un `402`). `GET .../executions` doit montrer :
+
+- l'étape source en `failed` (avec le détail de l'erreur) ;
+- la branche `failure` en `succeeded` (et reçoit l'erreur dans son contexte
+  d'entrée) ;
+- la branche `success` jamais empruntée en `skipped` — **jamais** `pending`
+  indéfiniment.
+
+C'est exactement le scénario couvert par `tests/test_onboarding_saas_workflow.py`
+(chapitre 9), et validé manuellement contre la stack Docker réelle pendant le
+développement à l'aide d'un mock HTTP contrôlable.

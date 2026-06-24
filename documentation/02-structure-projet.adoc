@@ -1,0 +1,63 @@
+== Structure du projet
+
+Organisation modulaire par domaine d'activité (« clean architecture » légère : pas de
+couches abstraites superflues, juste une séparation claire modèle / schémas / routes /
+logique métier) :
+
+[source,text]
+----
+flowfast/
+├── .github/workflows/ci.yml   # Pipeline CI (lint, typecheck, tests, migrations, browser)
+├── alembic.ini                # Configuration Alembic (migrations DB)
+├── migrations/
+│   ├── env.py
+│   └── versions/              # 5 révisions, voir chapitre 3 (modèle de données)
+├── documentation/              # Ce document (un fichier par chapitre + master.adoc)
+├── app/
+│   ├── main.py                 # Initialisation FastAPI, montage des routers
+│   ├── templates/               # Dashboard HTML (Jinja2)
+│   ├── web/
+│   │   └── routes.py            # Dashboard /ui (chapitre 7)
+│   ├── core/
+│   │   ├── config.py            # Settings (pydantic-settings, lecture .env)
+│   │   ├── database.py          # Moteur + session SQLAlchemy ASYNC (API)
+│   │   ├── database_sync.py     # Moteur SQLAlchemy SYNC (worker Celery)
+│   │   ├── redis.py             # Client Redis ASYNC (API)
+│   │   ├── redis_sync.py        # Client Redis SYNC (worker)
+│   │   └── security.py          # Dépendance d'authentification X-API-Key
+│   ├── domains/
+│   │   ├── workflows/
+│   │   │   ├── models.py               # SQLAlchemy : Workflow/Step/Edge/Execution
+│   │   │   ├── schemas.py              # Pydantic : validation, DSL de condition
+│   │   │   ├── routes.py               # Endpoints API JSON (/api/v1/workflows)
+│   │   │   ├── services.py             # Logique métier (création, trigger, lecture)
+│   │   │   ├── graph.py                # Logique pure du graphe (conditions, racines)
+│   │   │   └── execution_tracking.py   # Lecture/écriture sync du statut (worker)
+│   │   └── tasks/
+│   │       ├── tasks.py                 # La task Celery auto-dispatchante
+│   │       ├── orchestration.py         # Avance le graphe après chaque étape
+│   │       └── integrations.py          # Catalogue de connecteurs
+│   └── workers/
+│       └── celery_app.py        # Instance Celery (broker, sérialisation)
+├── tests/                       # cf. chapitre 9
+├── docker-compose.yml
+├── Dockerfile
+├── Makefile
+└── README.adoc
+----
+
+=== Pourquoi cette séparation async/sync
+
+Un détail qui structure plusieurs modules (`database.py` / `database_sync.py`,
+`redis.py` / `redis_sync.py`) : **l'API et le worker ne partagent pas de connexion**.
+
+- L'API (FastAPI) est entièrement asynchrone : `database.py` expose un moteur
+  `create_async_engine` et `redis.py` un client `redis.asyncio.Redis`.
+- Le worker (Celery) tourne dans des processus classiques, sans boucle
+  asyncio : `database_sync.py` expose un moteur `create_engine` (synchrone, dérivé de
+  la même `DATABASE_URL` en remplaçant le driver — `asyncpg` → `psycopg2`,
+  `aiosqlite` → `sqlite3`), et `redis_sync.py` un client `redis.Redis` classique.
+
+Tenter de partager une session/connexion asynchrone entre les deux lèverait
+`MissingGreenlet`/erreurs d'event loop. Cette séparation est décrite plus en détail
+au xref:08-persistance-observabilite.adoc[chapitre 8].

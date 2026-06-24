@@ -1,0 +1,90 @@
+== Persistance et observabilité
+
+=== Pourquoi deux moteurs DB (et deux clients Redis)
+
+L'API (FastAPI) est asynchrone de bout en bout ; le worker (Celery) tourne dans des
+processus classiques, sans boucle asyncio. Partager une session/connexion asynchrone
+entre les deux n'est pas possible (`MissingGreenlet`/erreurs d'event loop côté
+SQLAlchemy). La solution : deux moteurs distincts, dérivés de la même configuration.
+
+[source,python]
+----
+# app/core/database.py — API, async
+engine = create_async_engine(settings.DATABASE_URL, ...)
+AsyncSessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+# app/core/database_sync.py — worker, sync
+def _to_sync_url(url: str) -> str:
+    if url.startswith("postgresql+asyncpg://"):
+        return url.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
+    if url.startswith("sqlite+aiosqlite://"):
+        return url.replace("sqlite+aiosqlite://", "sqlite://", 1)
+    return url
+
+sync_engine = create_engine(_to_sync_url(settings.DATABASE_URL))
+SyncSessionLocal = sessionmaker(bind=sync_engine, expire_on_commit=False)
+----
+
+Même principe pour Redis : `app/core/redis.py` (client `redis.asyncio.Redis`, utilisé
+par l'API) et `app/core/redis_sync.py` (client `redis.Redis` classique, utilisé par
+`app/domains/tasks/orchestration.py` pour les verrous de dédoublonnage et le compteur
+de tâches en vol — cf. chapitre 4). Les deux pointent vers le **même serveur** Redis,
+juste avec des bibliothèques clientes différentes adaptées à chaque contexte
+d'exécution.
+
+`requirements.txt` inclut donc `psycopg2-binary` (driver Postgres synchrone), utilisé
+uniquement côté worker — `asyncpg` ne fonctionne pas hors d'une boucle asyncio.
+
+=== Le piège du commit avant dispatch
+
+`services.trigger_workflow` crée les lignes `WorkflowExecution`/`WorkflowStepExecution`
+(statut `PENDING`) **et committe explicitement** avant de dispatcher la moindre tâche
+Celery :
+
+[source,python]
+----
+db.add_all(step_executions.values())
+await db.flush()
+
+# Commit avant de dispatcher : le worker Celery écrit/lit via une connexion DB
+# synchrone séparée et doit déjà voir ces lignes - y compris en mode
+# task_always_eager, où la première étape s'exécute (et avance le graphe) *avant*
+# qu'on revienne de cette fonction.
+await db.commit()
+
+for root in roots:
+    execute_workflow_step_task.apply_async(...)
+----
+
+Sans ce commit explicite, le worker (connexion séparée) ne verrait pas encore ces
+lignes au moment où il essaierait de les lire/modifier — particulièrement visible en
+mode `task_always_eager` (tests), où le dispatch exécute la tâche *de façon
+synchrone, immédiatement*, avant même que la fonction appelante ne reprenne la main.
+
+=== Écriture du statut côté worker
+
+`app/domains/workflows/execution_tracking.py` centralise les lectures/écritures
+synchrones utilisées par le worker :
+
+[source,python]
+----
+def record_step_start(step_execution_id, execution_id) -> None: ...   # RUNNING + started_at
+def get_outgoing_edges(session, workflow_id, from_step_id) -> list[WorkflowEdge]: ...
+def get_step(session, step_id) -> WorkflowStep: ...
+def get_step_execution_for_step(session, execution_id, step_id) -> WorkflowStepExecution: ...
+def finalize_execution(session, execution_id) -> None: ...   # SKIPPED + statut global
+----
+
+`record_step_start` ouvre sa propre session courte (appelée au tout début de la
+tâche, avant l'appel HTTP). Le reste (`get_outgoing_edges`, `finalize_execution`...)
+est appelé depuis `orchestration.advance_workflow`, qui ouvre **une seule** session
+partagée pour tout le travail de fin d'étape (enregistrer le résultat, lire les
+edges, lire les étapes cibles, finaliser si besoin) — committée une fois à la fin.
+
+=== Consulter l'historique
+
+`GET /api/v1/workflows/{id}/executions` (chapitre 6) renvoie les exécutions les plus
+récentes en premier, chacune avec le détail de chaque étape (statut, résultat,
+erreur, horodatages). C'est la source de vérité pour observer un run — complétée par
+le dashboard (chapitre 7) pour une vue visuelle, et par Flower (chapitre 10) pour la
+supervision Celery brute (métriques de tâches, pas le détail métier du graphe).

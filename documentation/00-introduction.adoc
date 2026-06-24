@@ -1,0 +1,56 @@
+== Introduction et cas d'usage
+
+=== Pourquoi ce projet
+
+Dans une architecture web classique, certaines tâches métier sont lentes ou
+imprévisibles : appeler une API tierce (Stripe, Slack...), générer un rapport,
+transformer des données volumineuses. Si on les exécute de façon synchrone dans le
+cycle requête/réponse d'une API, on bloque l'appelant et on sature le serveur à la
+moindre lenteur côté tiers.
+
+FlowFast résout ce problème en servant de tampon haute disponibilité entre
+l'événement déclencheur (un webhook) et le traitement réel :
+
+. L'API réceptionne l'événement, valide sa structure en quelques millisecondes, et
+  répond immédiatement `202 Accepted`.
+. Le traitement métier (potentiellement plusieurs étapes, avec branchement selon le
+  résultat de chacune) est exécuté en arrière-plan par un cluster de workers Celery.
+. Si une étape échoue de façon transitoire (timeout réseau, service tiers
+  momentanément indisponible), elle est retentée automatiquement avec un backoff
+  exponentiel — sans jamais rejouer les étapes précédentes déjà exécutées avec succès.
+
+=== Le cas d'usage motivant : onboarding SaaS avec branchement
+
+L'exemple qui structure une bonne partie de ce projet (modèle, moteur d'exécution,
+tests) est l'inscription d'un client SaaS :
+
+. **Charger la carte bancaire** (Stripe).
+. Si le paiement est accepté → **créer le workspace** interne.
+. Si le paiement est refusé → **notifier l'équipe support**, sans jamais créer de
+  workspace pour un client qui n'a pas payé.
+
+Ce scénario illustre pourquoi une simple liste ordonnée d'étapes ne suffit pas : il
+faut un véritable graphe d'exécution avec des conditions, détaillé au
+xref:04-moteur-execution-graphe.adoc[chapitre 4].
+
+=== Ce que ce projet démontre
+
+- API asynchrone de bout en bout (FastAPI + SQLAlchemy 2.0 + `asyncpg`), sans jamais
+  bloquer la boucle d'événements.
+- Celery utilisé au-delà du simple `.delay()` : retry/backoff individuel par étape,
+  et un moteur de graphe dynamique auto-dispatchant (pas une chain statique).
+- Persistance et observabilité réelles : chaque étape de chaque exécution est
+  tracée en base, consultable via l'API ou le dashboard.
+- Un catalogue de connecteurs typés (webhook générique, Slack, Stripe) avec
+  validation de configuration par type.
+- Une suite de tests à plusieurs niveaux : unitaire, intégration asynchrone, BDD
+  (Gherkin), et navigateur réel (Playwright) — voir
+  xref:09-strategie-de-test.adoc[chapitre 9].
+- Une chaîne complète Docker/Alembic/CI, validée à chaque étape contre la vraie
+  stack (pas seulement des tests en mémoire) — voir
+  xref:10-docker-et-deploiement.adoc[chapitre 10] et
+  xref:11-ci-cd.adoc[chapitre 11].
+
+Les limites de scope assumées (pas un AND-join complet, pas d'authentification sur
+le dashboard, etc.) sont listées sans détour au
+xref:14-choix-de-scope-et-limites.adoc[dernier chapitre].

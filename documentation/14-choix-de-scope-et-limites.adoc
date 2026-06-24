@@ -1,0 +1,61 @@
+== Choix de scope et limites
+
+Ce projet est une démonstration de compétences, pas un produit destiné à de vrais
+utilisateurs (cf. chapitre 0). Certaines limites sont des choix de scope assumés, pas
+des oublis — elles sont listées ici sans détour plutôt que découvertes en démo.
+
+=== OR-join plutôt qu'AND-join
+
+Quand une étape a plusieurs parents potentiels, la première branche arrivée la
+déclenche ; il n'y a **pas** d'attente que tous les parents arrivent (chapitre 4). Un
+vrai AND-join demanderait de connaître, pour chaque exécution, quelles edges
+entrantes sont effectivement « live » selon les branches empruntées en amont — un
+problème de synchronisation distribuée nettement plus lourd que le reste de ce
+moteur. Plus gros effort/valeur-démo ratio des choix de cette liste.
+
+=== Pas d'authentification sur le dashboard
+
+Le dashboard, exposé sous `/ui`, n'a aucune protection, contrairement à l'API
+(`/api/v1`, en-tête `X-API-Key`). Documenté explicitement en tête de
+`app/web/routes.py` (chapitre 7) — ce n'est pas un oubli, mais ce dashboard n'est
+pas destiné à être exposé publiquement en l'état.
+
+=== Le formulaire de création UI ne couvre pas le branchement
+
+L'API JSON permet de définir des `edges`/conditions personnalisées ; le formulaire du
+dashboard ne crée que des workflows linéaires (chapitre 7). Pour démontrer le
+branchement en direct, il faut passer par l'API (`curl`/Swagger), pas par le
+formulaire.
+
+=== Catalogue de connecteurs fermé au runtime
+
+Ajouter un connecteur (au-delà de webhook/Slack/Stripe) demande d'écrire du code
+(chapitre 5) — pas de système de plugin chargé dynamiquement, pas d'interface
+d'administration pour enregistrer un nouveau type à chaud.
+
+=== Statut global de l'exécution volontairement grossier
+
+`WorkflowExecution.status` est `FAILED` si *au moins une* étape a échoué, `SUCCEEDED`
+sinon (chapitre 4) — même si cet échec a été géré normalement par une branche
+`failure` qui, elle, a réussi. Le signal précis (quelle étape a échoué, laquelle l'a
+gérée) est dans le détail par étape, pas dans ce statut global. Une distinction
+« échec géré » vs « échec non géré » au niveau global serait possible mais demanderait
+de savoir, par étape, si elle a une edge de gestion d'erreur sortante — pas implémenté.
+
+=== Pas de test de charge sous concurrence réelle
+
+Le dédoublonnage fan-in (verrou Redis `SETNX`) est prouvé logiquement par
+`test_orchestration.py` (deux appels séquentiels simulant deux branches), pas sous
+charge avec plusieurs workers réellement concurrents. Le mécanisme (`SETNX` est
+atomique côté Redis) est correct par construction, mais n'a pas été stress-testé.
+
+=== Pas de multi-tenant
+
+Une seule clé API partagée (`API_KEY`), aucune notion d'utilisateur ou
+d'organisation. Tous les workflows sont visibles par quiconque possède la clé.
+
+=== Pas d'observabilité au-delà de la DB et de Flower
+
+Pas de métriques exportées (Prometheus...), pas de traçage distribué. L'historique
+en base (chapitre 8) et Flower (chapitre 10) suffisent pour cette démo, mais ne
+remplaceraient pas un vrai système d'observabilité en production.

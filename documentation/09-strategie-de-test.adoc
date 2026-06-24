@@ -1,0 +1,142 @@
+== Stratégie de test
+
+Plus de 100 tests, >95% de couverture réelle (mesure fiable expliquée plus bas),
+répartis sur plusieurs niveaux délibérément différents — chacun prouve quelque chose
+que les autres ne prouvent pas.
+
+=== Niveaux de test
+
+[cols="1,2,3"]
+|===
+| Fichier(s) | Niveau | Ce qu'il prouve
+
+| `test_graph.py`
+| Unitaire, pur
+| `edge_matches`/`compute_root_steps` sans aucun I/O — logique de routage du graphe
+  isolée de toute infrastructure.
+
+| `test_orchestration.py`
+| Intégration ciblée (SQLite + fakeredis, sans Celery)
+| `advance_workflow()` directement : fan-out (une étape, deux edges qui matchent,
+  les deux dispatchées), dédoublonnage fan-in (deux parents qui convergent, un seul
+  dispatch effectif), finalisation (`SKIPPED`, statut global).
+
+| `test_onboarding_saas_workflow.py`
+| Intégration de bout en bout (mode `task_always_eager` de Celery)
+| Le scénario motivant complet (succès *et* échec de paiement) exécuté pour de vrai,
+  via la vraie tâche Celery, contre une DB SQLite fichier partagée et un Redis
+  `fakeredis` partagé entre les deux « connexions » (sync/async).
+
+| `test_workers.py`
+| Unitaire (mocks)
+| La logique HTTP/connecteur de la tâche (succès, fallback JSON, branche d'échec,
+  retry, dispatch des `StepDispatch` retournées) sans toucher DB/Redis réels.
+
+| `test_integrations.py`
+| Unitaire, pur
+| Le registre de connecteurs (`build_request`) pour chaque `IntegrationType`.
+
+| `test_schemas.py`
+| Unitaire (Pydantic)
+| Validation de configuration par connecteur, génération automatique des edges
+  linéaires, rejet des clés dupliquées/edges invalides/cycles.
+
+| `test_services.py`, `test_api.py`, `test_workflows_crud.py`, `test_security.py`
+| Intégration HTTP (httpx + ASGI in-process)
+| CRUD, déclenchement, authentification, idempotence — via `async_client`
+  (`httpx.AsyncClient` + `ASGITransport`, pas de vrai serveur réseau).
+
+| `test_web_routes.py`
+| Intégration HTTP du dashboard
+| Le HTML renvoyé est correct (codes de statut, redirections, contenu textuel) — mais
+  n'exécute jamais le JavaScript.
+
+| `test_ui_browser.py`
+| Navigateur réel (Playwright + Chromium headless)
+| Le dashboard fonctionne *réellement* dans un navigateur : remplissage de formulaire,
+  clic sur « + Ajouter une étape » (exécute le JS inline), rendu de la page de détail.
+  Détaillé en fin de chapitre.
+
+| `tests/features/*.feature` + `tests/step_defs/`
+| BDD (Gherkin / pytest-bdd)
+| Les règles métier du déclenchement, lisibles par un non-développeur.
+|===
+
+=== Scénarios BDD
+
+[source,gherkin]
+----
+Feature: Déclenchement d'un workflow via webhook
+
+  Background:
+    Given une clé API valide est fournie
+
+  Scenario: Un workflow actif est déclenché avec succès
+    Given un workflow actif nommé "Sync CRM"
+    When je déclenche ce workflow avec l'événement "user_signup"
+    Then la réponse a le statut 202
+    And une tâche Celery est déclenchée
+----
+
+`pytest-bdd` 8.x n'attend pas (`await`) les steps `async def` : chaque scénario isole
+donc son travail asynchrone (DB SQLite éphémère, Redis fake, client HTTP) dans un
+unique `asyncio.run()` au moment du step « When », l'état partagé entre steps suivant
+le pattern *World* de Cucumber (`tests/step_defs/test_workflow_trigger_steps.py`).
+
+=== Le piège de la mesure de couverture
+
+`pytest-cov` sous-comptait silencieusement les lignes situées *après* un `await` qui
+traverse le pont *greenlet* utilisé par SQLAlchemy async pour parler aux drivers
+(`aiosqlite`/`asyncpg`) — un `if` juste après une requête DB pouvait apparaître comme
+non couvert même quand un test l'exerçait clairement. Trouvé en comparant la
+couverture rapportée à un test manuel ciblé. Corrigé par une seule option dans
+`pyproject.toml` :
+
+[source,toml]
+----
+[tool.coverage.run]
+concurrency = ["greenlet"]
+----
+
+Sans ce réglage, la couverture rapportée était artificiellement basse (93% au lieu de
+~97% réels) — un bon rappel que la mesure de couverture elle-même peut avoir des
+angles morts spécifiques à la stack utilisée.
+
+=== Test navigateur réel (Playwright) et son isolation
+
+`test_ui_browser.py` pilote un vrai Chromium headless contre un vrai serveur uvicorn
+(lancé dans un thread dédié, avec sa propre boucle asyncio — un `AsyncClient`
+in-process ne charge ni n'exécute jamais de JavaScript, il fallait donc un serveur
+réseau réel).
+
+Problème rencontré : **pytest-playwright (API synchrone) et pytest-asyncio (mode
+strict) sont incompatibles dans une même session pytest.** La fixture `playwright`
+(session-scope) garde une boucle asyncio « active » sur le thread principal pour
+toute la durée de la session ; tout test `async def` exécuté ensuite dans la même
+session échoue avec `RuntimeError: Cannot run the event loop while another loop is
+running`. Solution : isoler ces tests, pas juste les contourner.
+
+[source,toml]
+----
+# pyproject.toml
+[tool.pytest.ini_options]
+markers = ["browser: tests Playwright (vrai navigateur) - exclus du run par défaut"]
+addopts = "-m 'not browser'"
+----
+
+Conséquences pratiques :
+
+- `pytest`/`make test`/`make coverage` excluent ces tests par défaut.
+- `make test-browser` les exécute seuls (installe Chromium au préalable).
+- La CI les exécute dans un **job GitHub Actions séparé**, non bloquant pour le reste
+  du pipeline (cf. xref:11-ci-cd.adoc[chapitre 11]).
+
+=== Commandes
+
+[source,bash]
+----
+make test            # Suite complète (hors tests navigateur), verbeux
+make bdd              # Scénarios Gherkin uniquement
+make coverage         # Suite + rapport de couverture (échoue sous 90%)
+make test-browser     # Tests Playwright (installe Chromium au préalable)
+----
