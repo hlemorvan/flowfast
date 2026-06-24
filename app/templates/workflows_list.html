@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Workflows - FlowFast{% endblock %}
+{% block content %}
+  <h1>Workflows</h1>
+
+  {% if error %}<div class="error">{{ error }}</div>{% endif %}
+
+  <table>
+    <thead><tr><th>Nom</th><th>Statut</th><th>Étapes</th></tr></thead>
+    <tbody>
+      {% for workflow in workflows %}
+      <tr>
+        <td><a href="/ui/workflows/{{ workflow.id }}">{{ workflow.name }}</a></td>
+        <td>
+          {% if workflow.is_active %}<span class="badge badge-active">actif</span>
+          {% else %}<span class="badge badge-inactive">inactif</span>{% endif %}
+        </td>
+        <td>{{ workflow.steps | length }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3" class="muted">Aucun workflow pour le moment.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Créer un workflow</h2>
+  <form method="post" action="/ui/workflows">
+    <p><label>Nom &nbsp;<input type="text" name="name" required minlength="2"></label></p>
+
+    <fieldset>
+      <legend>Étapes (exécutées dans l'ordre)</legend>
+      <div id="steps">
+        <div class="step-row">
+          <input type="text" name="step_name" placeholder="Nom de l'étape" required minlength="2">
+          <input type="text" name="step_target_url" placeholder="https://..." required>
+          <select name="step_integration_type">
+            <option value="webhook">webhook</option>
+            <option value="slack">slack</option>
+            <option value="stripe">stripe</option>
+          </select>
+          <input type="text" name="step_config" placeholder='config JSON, ex: {"channel": "#alerts"}'>
+        </div>
+      </div>
+      <button type="button" onclick="addStepRow()">+ Ajouter une étape</button>
+    </fieldset>
+
+    <input type="submit" value="Créer">
+  </form>
+
+  <script>
+    function addStepRow() {
+      const steps = document.getElementById("steps");
+      const row = steps.firstElementChild.cloneNode(true);
+      row.querySelectorAll("input").forEach((el) => { el.value = ""; });
+      row.querySelector("select").value = "webhook";
+      steps.appendChild(row);
+    }
+  </script>
+{% endblock %}

@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}{{ workflow.name }} - FlowFast{% endblock %}
+{% block content %}
+  <h1>{{ workflow.name }}
+    {% if workflow.is_active %}<span class="badge badge-active">actif</span>
+    {% else %}<span class="badge badge-inactive">inactif</span>{% endif %}
+  </h1>
+
+  {% if error %}<div class="error">{{ error }}</div>{% endif %}
+
+  <h2>Étapes</h2>
+  <table>
+    <thead><tr><th>#</th><th>Nom</th><th>Connecteur</th><th>URL</th><th>Config</th></tr></thead>
+    <tbody>
+      {% for step in workflow.steps %}
+      <tr>
+        <td>{{ step.position }}</td>
+        <td>{{ step.name }}</td>
+        <td><code>{{ step.integration_type.value }}</code></td>
+        <td>{{ step.target_url }}</td>
+        <td><code>{{ step.config }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Déclencher</h2>
+  <form method="post" action="/ui/workflows/{{ workflow.id }}/trigger">
+    <p><label>event_type &nbsp;<input type="text" name="event_type" value="user_signup" required minlength="2"></label></p>
+    <p><label>data (JSON) &nbsp;<input type="text" name="data" value="{}" size="50"></label></p>
+    <input type="submit" value="Déclencher">
+  </form>
+
+  <h2>Historique d'exécution</h2>
+  <table>
+    <thead><tr><th>Démarré</th><th>Statut</th><th>Task ID</th><th>Étapes</th></tr></thead>
+    <tbody>
+      {% for execution in executions %}
+      <tr>
+        <td>{{ execution.created_at }}</td>
+        <td><span class="badge badge-{{ execution.status.value }}">{{ execution.status.value }}</span></td>
+        <td><code>{{ execution.task_id }}</code></td>
+        <td>
+          {% for step_execution in execution.step_executions %}
+            <span class="badge badge-{{ step_execution.status.value }}" title="{{ step_execution.error or '' }}">
+              {{ step_execution.name }}
+            </span>
+          {% endfor %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">Aucune exécution pour le moment.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% endblock %}

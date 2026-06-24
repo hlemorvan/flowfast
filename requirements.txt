@@ -10,6 +10,8 @@ psycopg2-binary==2.9.9
 celery==5.4.0
 redis==5.0.6
 httpx==0.27.0
+jinja2==3.1.6
+python-multipart==0.0.32
 
 # Outils de Tests
 pytest==8.2.2

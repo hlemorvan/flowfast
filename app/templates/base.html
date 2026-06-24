@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>{% block title %}FlowFast{% endblock %}</title>
+  <style>
+    body { font-family: -apple-system, Helvetica, Arial, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    a { color: #2563eb; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 0.4rem; font-size: 0.8rem; font-weight: 600; }
+    .badge-pending { background: #f3f4f6; color: #4b5563; }
+    .badge-running { background: #dbeafe; color: #1d4ed8; }
+    .badge-succeeded { background: #dcfce7; color: #15803d; }
+    .badge-failed { background: #fee2e2; color: #b91c1c; }
+    .badge-active { background: #dcfce7; color: #15803d; }
+    .badge-inactive { background: #f3f4f6; color: #6b7280; }
+    fieldset { border: 1px solid #e5e7eb; border-radius: 0.4rem; margin-bottom: 1rem; }
+    .step-row { display: flex; gap: 0.5rem; margin-bottom: 0.5rem; }
+    .step-row input, .step-row select { padding: 0.3rem; }
+    .step-row input[type=text] { flex: 1; }
+    button, input[type=submit] { padding: 0.4rem 0.8rem; cursor: pointer; }
+    code { background: #f3f4f6; padding: 0.1rem 0.3rem; border-radius: 0.3rem; }
+    .error { background: #fee2e2; color: #b91c1c; padding: 0.5rem; border-radius: 0.4rem; margin: 1rem 0; }
+    .muted { color: #6b7280; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <p><a href="/ui/workflows">&larr; Workflows</a></p>
+  {% block content %}{% endblock %}
+</body>
+</html>
