@@ -1,6 +1,9 @@
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+
+from app.domains.workflows.models import ExecutionStatus
 
 
 class WebhookPayload(BaseModel):
@@ -37,3 +40,26 @@ class WorkflowResponse(BaseModel):
     name: str
     is_active: bool
     steps: list[WorkflowStepResponse]
+
+
+class WorkflowStepExecutionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    position: int
+    status: ExecutionStatus
+    result: dict | None
+    error: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class WorkflowExecutionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    task_id: str
+    status: ExecutionStatus
+    created_at: datetime
+    step_executions: list[WorkflowStepExecutionResponse]

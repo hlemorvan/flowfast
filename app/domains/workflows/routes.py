@@ -38,6 +38,15 @@ async def get_workflow(workflow_id: str, db: AsyncSession = Depends(get_db)):
     return workflow
 
 
+@router.get("/{workflow_id}/executions", response_model=list[schemas.WorkflowExecutionResponse])
+async def list_executions(workflow_id: str, db: AsyncSession = Depends(get_db)):
+    """Liste l'historique d'exécution d'un workflow (la plus récente d'abord)."""
+    workflow = await services.get_workflow(db, workflow_id)
+    if not workflow:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow non trouvé")
+    return await services.list_executions(db, workflow_id)
+
+
 @router.post("/{workflow_id}/trigger", status_code=status.HTTP_202_ACCEPTED)
 async def trigger_workflow(
     workflow_id: str,

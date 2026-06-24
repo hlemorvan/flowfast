@@ -7,7 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.domains.tasks.tasks import execute_workflow_step_task
-from app.domains.workflows.models import Workflow, WorkflowStep
+from app.domains.workflows.models import (
+    Workflow,
+    WorkflowExecution,
+    WorkflowStep,
+    WorkflowStepExecution,
+)
 from app.domains.workflows.schemas import WorkflowCreate
 
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
@@ -59,20 +64,45 @@ async def get_workflow(db: AsyncSession, workflow_id: str) -> Workflow | None:
     return result.scalar_one_or_none()
 
 
-def _build_step_chain(workflow_id: str, steps: list[WorkflowStep], initial_context: dict) -> Signature:
+def _build_step_chain(
+    workflow_id: str,
+    execution_id: str,
+    steps: list[WorkflowStep],
+    step_execution_ids: list[UUID],
+    initial_context: dict,
+) -> Signature:
     """Construit (sans rien dispatcher) la Celery chain exécutant les étapes dans l'ordre.
 
     La première étape reçoit explicitement initial_context ; pour les suivantes, c'est
     Celery qui préfixe automatiquement le résultat de l'étape précédente comme premier
-    argument (sémantique standard d'une chain).
+    argument (sémantique standard d'une chain). execution_id et step_execution_ids
+    permettent à chaque tâche de tracer son propre statut en base.
     """
-    first_step, *remaining_steps = steps
+    last_index = len(steps) - 1
+    first_step = steps[0]
     signatures = [
-        execute_workflow_step_task.s(initial_context, workflow_id, first_step.name, first_step.target_url)
+        execute_workflow_step_task.s(
+            initial_context,
+            workflow_id,
+            execution_id,
+            first_step.name,
+            first_step.target_url,
+            str(step_execution_ids[0]),
+            last_index == 0,
+        )
     ]
-    signatures += [
-        execute_workflow_step_task.s(workflow_id, step.name, step.target_url) for step in remaining_steps
-    ]
+    for index in range(1, len(steps)):
+        step = steps[index]
+        signatures.append(
+            execute_workflow_step_task.s(
+                workflow_id,
+                execution_id,
+                step.name,
+                step.target_url,
+                str(step_execution_ids[index]),
+                index == last_index,
+            )
+        )
     return chain(*signatures)
 
 
@@ -117,10 +147,44 @@ async def trigger_workflow(
             if existing_task_id and existing_task_id != "pending":
                 return existing_task_id
 
-    step_chain = _build_step_chain(workflow_id, workflow.steps, payload)
+    execution = WorkflowExecution(workflow_id=workflow.id, task_id="pending")
+    db.add(execution)
+    await db.flush()
+
+    step_executions = [
+        WorkflowStepExecution(
+            execution_id=execution.id, step_id=step.id, name=step.name, position=step.position
+        )
+        for step in workflow.steps
+    ]
+    db.add_all(step_executions)
+    await db.flush()
+
+    # Commit avant de dispatcher : le worker Celery écrit son statut via une connexion
+    # DB synchrone séparée (app.core.database_sync) et doit déjà voir ces lignes -
+    # y compris en mode task_always_eager, où la chain s'exécute *avant* qu'on revienne
+    # de cette fonction.
+    await db.commit()
+
+    step_chain = _build_step_chain(
+        workflow_id, str(execution.id), workflow.steps, [se.id for se in step_executions], payload
+    )
     async_result = step_chain.apply_async()
+
+    execution.task_id = async_result.id
+    await db.commit()
 
     if redis_key:
         await redis_client.set(redis_key, async_result.id, ex=IDEMPOTENCY_TTL_SECONDS)
 
     return async_result.id
+
+
+async def list_executions(db: AsyncSession, workflow_id: str) -> list[WorkflowExecution]:
+    """Liste les exécutions d'un workflow, les plus récentes d'abord."""
+    result = await db.execute(
+        select(WorkflowExecution)
+        .where(WorkflowExecution.workflow_id == UUID(workflow_id))
+        .order_by(WorkflowExecution.created_at.desc())
+    )
+    return list(result.scalars().all())

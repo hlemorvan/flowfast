@@ -1,6 +1,11 @@
 # app/domains/tasks/tasks.py
 import httpx
 
+from app.domains.workflows.execution_tracking import (
+    record_step_failure,
+    record_step_start,
+    record_step_success,
+)
 from app.workers.celery_app import celery_app
 
 
@@ -21,18 +26,34 @@ def _safe_json(response: httpx.Response) -> dict:
     retry_backoff_max=60
 )
 def execute_workflow_step_task(
-    self, context: dict, workflow_id: str, step_name: str, target_url: str
+    self,
+    context: dict,
+    workflow_id: str,
+    execution_id: str,
+    step_name: str,
+    target_url: str,
+    step_execution_id: str,
+    is_last_step: bool,
 ) -> dict:
     """Exécute une étape du workflow : POST vers target_url, fusionne le résultat dans le contexte.
 
     Une étape = une tâche Celery distincte : si elle échoue, seule cette étape est
     retentée (retry/backoff individuel), pas les étapes précédentes déjà exécutées
-    avec succès dans la chaîne.
+    avec succès dans la chaîne. Le statut de chaque tentative est tracé en base
+    (WorkflowStepExecution) via execution_tracking, pour que l'historique survive
+    même si personne ne regarde les logs au moment où ça se passe.
     """
-    with httpx.Client(timeout=5.0) as client:
-        response = client.post(
-            target_url, json={"workflow_id": workflow_id, "step": step_name, "context": context}
-        )
-        response.raise_for_status()
+    record_step_start(step_execution_id, execution_id)
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            response = client.post(
+                target_url, json={"workflow_id": workflow_id, "step": step_name, "context": context}
+            )
+            response.raise_for_status()
+        result = _safe_json(response)
+    except Exception as exc:
+        record_step_failure(step_execution_id, execution_id, str(exc))
+        raise
 
-    return {**context, step_name: _safe_json(response)}
+    record_step_success(step_execution_id, execution_id, result, is_last_step)
+    return {**context, step_name: result}

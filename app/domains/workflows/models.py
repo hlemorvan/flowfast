@@ -1,9 +1,20 @@
+import enum
 import uuid
+from datetime import datetime
 
-from sqlalchemy import ForeignKey, UniqueConstraint, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, Text, UniqueConstraint, Uuid
+from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql import func
 
 from app.core.database import Base
+
+
+class ExecutionStatus(str, enum.Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
 
 
 class Workflow(Base):
@@ -46,3 +57,51 @@ class WorkflowStep(Base):
     position: Mapped[int] = mapped_column(nullable=False)
 
     workflow: Mapped["Workflow"] = relationship(back_populates="steps")
+
+
+class WorkflowExecution(Base):
+    """Une exécution = un déclenchement de workflow (un task_id Celery racine)."""
+
+    __tablename__ = "workflow_executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"), nullable=False)
+    task_id: Mapped[str] = mapped_column(nullable=False)
+    status: Mapped[ExecutionStatus] = mapped_column(
+        SAEnum(ExecutionStatus, native_enum=False, length=20),
+        default=ExecutionStatus.PENDING,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    step_executions: Mapped[list["WorkflowStepExecution"]] = relationship(
+        back_populates="execution",
+        order_by="WorkflowStepExecution.position",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class WorkflowStepExecution(Base):
+    """Trace l'exécution d'une étape donnée (statut, résultat, erreur) pour une WorkflowExecution."""
+
+    __tablename__ = "workflow_step_executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    execution_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_executions.id"), nullable=False)
+    step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"), nullable=False)
+    # Dénormalisé : on garde le nom/la position au moment de l'exécution, pour ne pas
+    # dépendre d'une étape qui pourrait être modifiée/supprimée plus tard.
+    name: Mapped[str] = mapped_column(nullable=False)
+    position: Mapped[int] = mapped_column(nullable=False)
+    status: Mapped[ExecutionStatus] = mapped_column(
+        SAEnum(ExecutionStatus, native_enum=False, length=20),
+        default=ExecutionStatus.PENDING,
+        nullable=False,
+    )
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    execution: Mapped["WorkflowExecution"] = relationship(back_populates="step_executions")
