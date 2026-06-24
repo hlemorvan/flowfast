@@ -1,0 +1,488 @@
+= FlowFast : Plateforme d'Automatisation de Workflows Asynchrones Haute Performance
+:author: Hervé LE MORVAN / https://github.com/hlemorvan
+:email: hlemorvan@gmail.com
+:revdate: Juin 2026
+:toc: left
+:toclevels: 3
+:icons: font
+:source-highlighter: coderay
+:numbered:
+
+FlowFast est un moteur d'exécution d'arrière-plan conçu pour interconnecter des applications web et automatiser des tâches répétitives basées sur des événements, à l'image d'un Zapier ou d'un Make auto-hébergé. 
+
+L'application expose une API capable de recevoir des flux massifs de données (via Webhooks), de valider les charges utiles, et d'exécuter des suites d'actions complexes (notifications, requêtes API tierces, transformations de données) sans jamais bloquer ou ralentir l'utilisateur final.
+
+== 1. À quoi sert ce projet ? (Cas d'usage)
+
+Dans une architecture web moderne, certaines tâches métiers sont lourdes et imprévisibles (appels d'API tierces lentes, génération de rapports, traitement de données volumineuses). Si une API classique gère ces tâches de manière synchrone, elle se sature rapidement, entraînant des lenteurs ou des pannes pour les utilisateurs.
+
+`FlowFast` résout ce problème en servant de **tampon haute performance** :
+
+. *Disponibilité maximale* : L'API réceptionne l'événement, valide sa structure en quelques millisecondes, et répond immédiatement `202 Accepted` au client.
+. *Traitement asynchrone* : La logique métier lourde est immédiatement poussée dans une file d'attente sécurisée, puis exécutée en arrière-plan par un cluster de workers dédiés.
+. *Résilience native* : Si un service externe est en panne ou inaccessible, la plateforme n'échoue pas ; elle planifie automatiquement des tentatives ultérieures intelligentes sans impacter le reste du trafic.
+
+---
+
+== 2. Architecture Technique et Flux de Données
+
+L'application repose sur quatre composants principaux conteneurisés :
+
+. *FastAPI (Couche API)* : Serveur ASGI asynchrone gérant l'ingestion des requêtes et la configuration des workflows.
+. *Redis (Message Broker & Cache)* : Transporteur de messages à faible latence assurant la liaison entre l'API et les workers.
+. *Celery (Couche Worker)* : Pool de workers asynchrones dédiés au traitement des tâches de fond et des requêtes réseau sortantes.
+. *PostgreSQL (Stockage)* : Base de données relationnelle persistante avec accès asynchrone via `asyncpg`.
+
+=== 2.1. Diagramme Conceptuel du Flux
+
+[NOTE]
+====
+1. Le client `POST` un événement sur `/api/v1/triggers/{trigger_id}`.
+2. FastAPI valide le schéma via *Pydantic*, interroge la DB de manière asynchrone pour charger le workflow associé, et pousse une tâche dans *Redis*.
+3. L'API répond instantanément `202 Accepted` au client avec l'ID du job.
+4. Un worker *Celery* libre récupère la tâche, exécute la séquence d'actions, gère les politiques de _retry_ si nécessaire, et met à jour le statut en DB.
+====
+
+---
+
+== 3. Structure du Projet (Clean Architecture)
+
+Le projet adopte une structure modulaire par domaine d'activité pour faciliter la maintenance et l'évolution du code.
+
+[source,text]
+----
+flowfast/
+├── .github/workflows/ci.yml # Pipeline CI (lint, typecheck, tests + couverture)
+├── alembic.ini               # Configuration Alembic (migrations DB)
+├── migrations/                # Migrations de schéma (versionnées, async)
+│   ├── env.py
+│   └── versions/
+├── app/
+│   ├── __init__.py
+│   ├── main.py              # Initialisation de l'application FastAPI
+│   ├── core/                # Configurations globales, sécurité et DB
+│   │   ├── config.py
+│   │   ├── database.py      # Configuration session SQLAlchemy Async
+│   │   ├── redis.py         # Client Redis partagé (idempotence)
+│   │   └── security.py      # Dépendance d'authentification par clé API
+│   ├── domains/             # Logique métier par domaine
+│   │   ├── workflows/
+│   │   │   ├── models.py    # Modèles SQLAlchemy
+│   │   │   ├── schemas.py   # Modèles Pydantic (Input/Output)
+│   │   │   ├── routes.py    # Endpoints FastAPI
+│   │   │   └── services.py  # Logique métier pure
+│   │   └── tasks/
+│   │       └── tasks.py     # Définitions des tâches Celery
+│   └── workers/
+│       └── celery_app.py    # Configuration de l'instance Celery
+├── tests/                   # Suite de tests (48 tests, ~94% de couverture)
+│   ├── conftest.py          # Fixtures Pytest (DB async, Redis fake, client)
+│   ├── features/            # Scénarios BDD en Gherkin (pytest-bdd)
+│   │   └── workflow_trigger.feature
+│   ├── step_defs/           # Steps Python associés aux scénarios Gherkin
+│   ├── test_api.py          # Tests d'intégration API
+│   ├── test_onboarding_saas_workflow.py  # Démo multi-étapes (Celery chain, eager mode)
+│   ├── test_security.py     # Tests d'authentification par clé API
+│   ├── test_workflows_crud.py
+│   └── test_workers.py      # Tests unitaires des tâches Celery
+├── docker-compose.yml       # Orchestration locale du cluster
+├── Dockerfile               # Build multi-stage optimisé pour Python
+├── Makefile                 # install / test / coverage / lint / migrate / docker
+└── README.adoc
+----
+
+---
+
+== 4. Implémentations Clés et Extraits de Code
+
+=== 4.1. Gestion Asynchrone de la Base de Données (SQLAlchemy 2.0)
+
+Pour éviter de bloquer l'Event Loop de FastAPI, l'accès à la base de données utilise l'extension asynchrone de SQLAlchemy combinée au pilote `asyncpg`.
+
+[source,python]
+----
+# app/core/database.py
+engine = create_async_engine(settings.DATABASE_URL, echo=settings.SQL_ECHO, ...)
+
+AsyncSessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    """Injecteur de dépendance pour les routes FastAPI."""
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+----
+
+Le schéma de la base n'est plus créé au démarrage de l'application : il est désormais géré par des migrations *Alembic* versionnées (voir section "Migrations de schéma" plus loin).
+
+=== 4.2. Ingestion API Non-Bloquante, Authentifiée et Idempotente
+
+Chaque endpoint du domaine `workflows` est protégé par une clé API (en-tête `X-API-Key`). L'endpoint de déclenchement délègue toute la logique métier à la couche service, et supporte un en-tête `Idempotency-Key` optionnel pour rejouer une requête sans déclencher deux fois la même action.
+
+[source,python]
+----
+# app/domains/workflows/routes.py
+router = APIRouter(prefix="/workflows", tags=["Workflows"], dependencies=[Depends(verify_api_key)])
+
+@router.post("/{workflow_id}/trigger", status_code=status.HTTP_202_ACCEPTED)
+async def trigger_workflow(
+    workflow_id: str,
+    payload: schemas.WebhookPayload,
+    db: AsyncSession = Depends(get_db),
+    redis_client: Redis = Depends(get_redis),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    try:
+        task_id = await services.trigger_workflow(
+            db, workflow_id, payload.model_dump(), redis_client, idempotency_key
+        )
+    except services.WorkflowNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workflow non trouvé") from exc
+    except services.WorkflowInactiveError as exc:
+        raise HTTPException(status_code=409, detail="Workflow désactivé") from exc
+
+    return {"status": "En cours de traitement", "task_id": task_id}
+----
+
+La déduplication d'idempotence repose sur un `SET ... NX EX` Redis (clé `idempotency:{workflow_id}:{idempotency_key}`) : la première requête réserve la clé et déclenche la tâche Celery, tout replay ultérieur avec la même clé renvoie le `task_id` déjà émis sans redéclencher l'action.
+
+=== 4.3. Workflows Multi-Étapes (Celery chain)
+
+Un `Workflow` n'est plus une URL unique : c'est une séquence ordonnée d'étapes (`WorkflowStep`), chacune appelant son propre `target_url`. Les étapes sont exécutées dans l'ordre via une **Celery chain** : chaque étape est une tâche distincte, avec son propre retry/backoff — si l'étape 3 échoue, seule elle est retentée, les étapes 1 et 2 déjà exécutées avec succès ne sont jamais rejouées. C'est important dès qu'une étape n'est pas idempotente (ex : ne pas refacturer un client Stripe parce qu'une notification Slack a échoué plus loin dans la séquence).
+
+Le résultat de chaque étape est fusionné dans un *contexte* transmis à l'étape suivante (Celery prépend automatiquement le résultat de la tâche précédente comme premier argument de la suivante — c'est la sémantique standard d'une chain) :
+
+[source,python]
+----
+# app/domains/tasks/tasks.py
+@celery_app.task(
+    bind=True,
+    max_retries=5,
+    default_retry_delay=2,
+    autoretry_for=(httpx.RequestError,),
+    retry_backoff=True,  # Multiplie le délai par 2 à chaque échec (2s, 4s, 8s, 16s...)
+    retry_backoff_max=60
+)
+def execute_workflow_step_task(self, context: dict, workflow_id: str, step_name: str, target_url: str) -> dict:
+    """Exécute une étape : POST vers target_url, fusionne le résultat dans le contexte."""
+    with httpx.Client(timeout=5.0) as client:
+        response = client.post(target_url, json={"workflow_id": workflow_id, "step": step_name, "context": context})
+        response.raise_for_status()
+
+    return {**context, step_name: _safe_json(response)}
+----
+
+[source,python]
+----
+# app/domains/workflows/services.py
+def _build_step_chain(workflow_id: str, steps: list[WorkflowStep], initial_context: dict) -> Signature:
+    """Construit (sans rien dispatcher) la chain exécutant les étapes dans l'ordre."""
+    first_step, *remaining_steps = steps
+    signatures = [
+        execute_workflow_step_task.s(initial_context, workflow_id, first_step.name, first_step.target_url)
+    ]
+    signatures += [
+        execute_workflow_step_task.s(workflow_id, step.name, step.target_url) for step in remaining_steps
+    ]
+    return chain(*signatures)
+----
+
+=== 4.4. Exemple Concret : Onboarding SaaS en 3 Étapes
+
+Le cas d'usage qui a motivé ce design : à l'inscription d'un client, exécuter dans l'ordre *créer le client Stripe* → *créer le workspace en base interne* → *notifier l'équipe sur Slack*, sans jamais risquer de refacturer Stripe si Slack tombe en panne.
+
+[source,json]
+----
+{
+  "name": "Onboarding SaaS",
+  "steps": [
+    {"name": "Créer client Stripe", "target_url": "https://api.stripe.com/v1/customers"},
+    {"name": "Créer workspace", "target_url": "https://internal.flowfast.io/workspaces"},
+    {"name": "Notifier Slack", "target_url": "https://hooks.slack.com/services/..."}
+  ]
+}
+----
+
+Ce scénario exact est couvert par un test dédié (`tests/test_onboarding_saas_workflow.py`) qui exécute la chain pour de vrai via le mode `task_always_eager` de Celery (synchrone, sans broker — seuls les appels HTTP sortants sont mockés), et vérifie que le contexte final accumule bien le résultat des 3 étapes dans l'ordre.
+
+---
+
+== 5. Stratégie de Validation et de Test (Pytest)
+
+La suite de tests valide la non-régression sur l'asynchronisme de l'API et mocke les dépendances réseau pour garantir la reproductibilité.
+
+=== 5.1. Exemple de Test d'Intégration Asynchrone
+[source,python]
+----
+# tests/test_api.py
+import pytest
+from httpx import AsyncClient
+from fastapi import status
+
+@pytest.mark.asyncio
+async def test_trigger_workflow_success(async_client: AsyncClient, mock_celery_delay, create_test_workflow):
+    """Vérifie que l'API valide la requête et répond 202 sans bloquer."""
+    workflow = await create_test_workflow(name="Test Workflow")
+    payload = {"event_type": "user_signup", "data": {"email": "test@flowfast.io"}}
+    
+    response = await async_client.post(
+        f"/api/v1/workflows/{workflow.id}/trigger",
+        json=payload
+    )
+    
+    assert response.status_code == status.HTTP_202_ACCEPTED
+    assert response.json()["status"] == "En cours de traitement"
+    assert "task_id" in response.json()
+    mock_celery_delay.assert_called_once()
+----
+
+=== 5.2. Scénarios BDD (pytest-bdd)
+
+En complément des tests unitaires/intégration, les règles métier du déclenchement de workflow sont aussi décrites en Gherkin (`tests/features/workflow_trigger.feature`), lisible par un non-développeur :
+
+[source,gherkin]
+----
+Feature: Déclenchement d'un workflow via webhook
+
+  Background:
+    Given une clé API valide est fournie
+
+  Scenario: Un workflow actif est déclenché avec succès
+    Given un workflow actif nommé "Sync CRM"
+    When je déclenche ce workflow avec l'événement "user_signup"
+    Then la réponse a le statut 202
+    And une tâche Celery est déclenchée
+----
+
+Les steps correspondants vivent dans `tests/step_defs/test_workflow_trigger_steps.py` et s'exécutent avec la même commande `pytest` (pas de runner séparé). Point notable : `pytest-bdd` 8.x n'awaite pas les steps `async def` — chaque scénario isole donc son travail asynchrone (DB SQLite éphémère, Redis fake, client HTTP) dans un unique `asyncio.run()` au moment du step "When", l'état partagé entre steps suivant le pattern *World* de Cucumber.
+
+---
+
+== 6. Déploiement et Environnement (Docker)
+
+Le projet s'exécute localement via une seule commande grâce à un fichier `docker-compose.yml` de production-ready.
+
+=== 6.1. Orchestration Compose
+
+[source,yaml]
+----
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: flowfast
+      POSTGRES_PASSWORD: secret_password
+      POSTGRES_DB: flowfast_db
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  api:
+    build: .
+    # Les migrations Alembic sont appliquées avant de démarrer l'API
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flowfast:secret_password@postgres/flowfast_db
+      - REDIS_URL=redis://redis:6379/0
+      - API_KEY=${API_KEY:-dev-secret-key}
+    depends_on:
+      - postgres
+      - redis
+
+  worker:
+    build: .
+    command: celery -A app.workers.celery_app worker --loglevel=info --uid=nobody
+    volumes:
+      - .:/app
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flowfast:secret_password@postgres/flowfast_db
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      - redis
+
+  dashboard:
+    image: mher/flower
+    ports:
+      - "5555:5555"
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
+----
+
+---
+
+== 7. Instructions de Lancement Rapide
+
+[source,bash]
+----
+# 1. Cloner le dépôt
+git clone https://github.com/votre-compte/flowfast.git
+cd flowfast
+
+# 2. Lancer l'infrastructure complète
+docker-compose up --build
+
+# 3. Accéder aux services
+# -> API (Documentation Swagger) : http://localhost:8000/docs
+# -> Monitoring Celery (Flower) : http://localhost:5555
+----
+
+=== 7.1. Makefile (développement local)
+
+Un `Makefile` est fourni pour les tâches courantes de développement, sans passer par Docker. Il crée et gère un environnement virtuel local (`.venv`).
+
+[source,bash]
+----
+make help        # Liste toutes les cibles disponibles
+make install     # Crée .venv et installe les dépendances
+make run          # Lance l'API en local (uvicorn --reload)
+make worker       # Lance un worker Celery en local
+make test         # Exécute la suite de tests
+make coverage     # Exécute les tests + rapport de couverture (échoue sous 90%)
+make lint         # Vérifie le style et les erreurs statiques (ruff)
+make typecheck    # Vérifie le typage statique (mypy)
+make migrate      # Applique les migrations Alembic en attente
+make migrate-create m="message"  # Crée une nouvelle migration
+make build        # Construit les images Docker (api + worker)
+make up           # Démarre l'infrastructure Docker complète
+make clean        # Supprime .venv, caches et rapports de couverture
+----
+
+== 8. Migrations de Schéma (Alembic) et CI
+
+=== 8.1. Migrations
+
+Le schéma de la base n'est plus créé automatiquement au démarrage de l'API (l'ancien `Base.metadata.create_all()` a été retiré) : il est désormais versionné via *Alembic*, ce qui permet des évolutions de schéma traçables et réversibles.
+
+[source,bash]
+----
+make migrate                          # Applique les migrations en attente
+make migrate-create m="ajoute un champ"  # Génère une nouvelle révision
+----
+
+En conteneur, le service `api` exécute `alembic upgrade head` avant de démarrer `uvicorn` (voir `docker-compose.yml`).
+
+=== 8.2. Intégration Continue
+
+Un pipeline GitHub Actions (`.github/workflows/ci.yml`) s'exécute sur chaque push/PR vers `main` : lint (`ruff`), typage (`mypy`), tests + couverture (seuil 90%), et vérification que les migrations Alembic s'appliquent proprement (upgrade puis downgrade sur une base SQLite jetable).
+
+=== 8.3. Authentification et Idempotence
+
+Tous les endpoints du domaine `workflows` exigent un en-tête `X-API-Key` valide (clé configurée via `API_KEY` dans `.env`) ; une clé absente ou invalide renvoie `401 Unauthorized`.
+
+L'endpoint de déclenchement accepte en plus un en-tête `Idempotency-Key` optionnel : un replay avec la même clé ne redéclenche pas l'exécution Celery et renvoie le `task_id` déjà émis.
+
+== 9. Générer le pdf de cette Documentation
+
+sudo apt update
+sudo apt install ruby-asciidoctor-pdf
+asciidoctor-pdf *.adoc
+
+== 10. Guide de Validation et Tests d'Intégration de Bout en Bout
+
+Ce scénario décrit la marche à suivre pour valider l'intégration des composants de l'architecture, de l'ingestion d'un événement HTTP jusqu'à son traitement final par la couche Worker. Nous simulons ici un flux de production réel : l'onboarding d'un client SaaS en 3 étapes (Stripe → workspace interne → notification Slack).
+
+=== 10.1. Étape 1 : Création du Workflow Multi-Étapes via l'API
+
+Plus besoin d'insérer une ligne en base à la main : un endpoint dédié permet de créer le workflow et ses étapes ordonnées (notez l'en-tête `X-API-Key`, obligatoire sur tout le domaine `workflows`).
+
+[source,bash]
+----
+curl -X 'POST' \
+  'http://localhost:8000/api/v1/workflows' \
+  -H 'X-API-Key: dev-secret-key' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "name": "Onboarding SaaS",
+  "is_active": true,
+  "steps": [
+    {"name": "Créer client Stripe", "target_url": "https://api.tierce-party.com/stripe-webhook"},
+    {"name": "Créer workspace", "target_url": "https://api.tierce-party.com/workspace-webhook"},
+    {"name": "Notifier Slack", "target_url": "https://api.tierce-party.com/slack-webhook"}
+  ]
+}'
+----
+
+La réponse `201 Created` renvoie l'objet workflow créé (avec ses 3 étapes, dans l'ordre), dont l'`id` (UUID) est utilisé à l'étape suivante.
+
+=== 10.2. Étape 2 : Ingestion de l'Événement (Déclenchement du Webhook)
+
+Simulez l'envoi d'une charge utile (payload) depuis une application cliente à l'aide de `curl`. Cet appel cible l'endpoint ASGI exposé par le service FastAPI.
+
+[source,bash]
+----
+curl -X 'POST' \
+  'http://localhost:8000/api/v1/workflows/<id-retourné-à-l-étape-1>/trigger' \
+  -H 'accept: application/json' \
+  -H 'X-API-Key: dev-secret-key' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: usr_2026_99x-signup' \
+  -d '{
+  "event_type": "user_signup",
+  "data": {
+    "user_id": "usr_2026_99x",
+    "email": "hlemorvan@gmail.com",
+    "plan": "premium",
+    "source": "marketing_campaign"
+  }
+}'
+----
+
+L'en-tête `Idempotency-Key` est optionnel : en le rejouant à l'identique, un second appel renverrait le même `task_id` sans redéclencher l'exécution.
+
+=== 10.3. Étape 3 : Comportement de la Couche Ingestion (FastAPI)
+
+Grâce à la nature asynchrone de l'API, le serveur valide la structure des données via Pydantic en quelques millisecondes, publie la tâche dans le broker Redis, et retourne immédiatement un code d'état `202 Accepted` au client émetteur :
+
+[source,json]
+----
+{
+  "status": "En cours de traitement",
+  "task_id": "d3b07384-d113-4956-a5db-c38a39c9f0c2"
+}
+----
+
+Ce comportement garantit le non-blocage et la disponibilité maximale de l'application amont.
+
+=== 10.4. Étape 4 : Supervision du Traitement de Fond (Celery & Flower)
+
+Le cycle de vie et le statut de l'exécution de la tâche en arrière-plan peuvent être suivis via deux canaux :
+
+1. **Via le tableau de bord de supervision (Flower)** : Accédez à `http://localhost:5555` pour observer les métriques d'exécution en temps réel et confirmer la transition de la tâche vers l'état `SUCCESS`.
+2. **Via les journaux d'exécution (Logs) du cluster** : Inspectez la sortie standard du worker pour valider le traitement séquentiel des 3 étapes (une tâche Celery par étape, chaînées) :
+
+[source,text]
+----
+$ docker compose logs worker
+
+worker-1  | [2026-06-24 17:35:10,412: INFO/MainProcess] Task app.domains.tasks.tasks.execute_workflow_step_task[a1b2...] received
+worker-1  | [2026-06-24 17:35:10,845: INFO/ForkPoolWorker-1] Task ...execute_workflow_step_task[a1b2...] succeeded in 0.43s: {'event_type': 'user_signup', 'Créer client Stripe': {...}}
+worker-1  | [2026-06-24 17:35:10,850: INFO/MainProcess] Task app.domains.tasks.tasks.execute_workflow_step_task[c3d4...] received
+worker-1  | [2026-06-24 17:35:11,210: INFO/ForkPoolWorker-1] Task ...execute_workflow_step_task[c3d4...] succeeded in 0.36s: {..., 'Créer workspace': {...}}
+worker-1  | [2026-06-24 17:35:11,215: INFO/MainProcess] Task app.domains.tasks.tasks.execute_workflow_step_task[e5f6...] received
+worker-1  | [2026-06-24 17:35:11,490: INFO/ForkPoolWorker-1] Task ...execute_workflow_step_task[e5f6...] succeeded in 0.27s: {..., 'Notifier Slack': {...}}
+----
+
+[TIP]
+====
+**Validation des Politiques de Résilience :**
+Pour tester le comportement du système en mode dégradé, configurez une étape dont le `target_url` pointe vers un domaine volontairement inaccessible (ex: `https://api.invalid-domain-test.com/webhook`) puis déclenchez le workflow. Les logs du worker mettront en évidence les tentatives successives de réexécution appliquées par notre politique d'__Exponential Backoff__ sur *cette seule étape* (retries espacés de 2s, 4s, 8s...) — les étapes précédentes, déjà exécutées avec succès, ne sont jamais rejouées.
+====
