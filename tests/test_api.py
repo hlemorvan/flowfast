@@ -73,6 +73,25 @@ async def test_trigger_workflow_idempotency_key_prevents_duplicate_dispatch(
     mock_celery_chain.assert_called_once()
 
 @pytest.mark.asyncio
+async def test_trigger_workflow_no_steps(
+    async_client: AsyncClient, mock_celery_chain, create_test_workflow, db_session
+):
+    """Vérifie que l'API refuse de déclencher un workflow sans aucune étape configurée."""
+    workflow = await create_test_workflow(name="Sans étape")
+    workflow.steps.clear()
+    await db_session.flush()
+    payload = {"event_type": "test", "data": {}}
+
+    response = await async_client.post(
+        f"/api/v1/workflows/{workflow.id}/trigger",
+        json=payload
+    )
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.json()["detail"] == "Workflow sans étape configurée"
+    mock_celery_chain.assert_not_called()
+
+@pytest.mark.asyncio
 async def test_trigger_workflow_not_found(async_client: AsyncClient, mock_celery_chain):
     """Vérifie que l'API renvoie une erreur 404 si l'UUID n'existe pas en base."""
     fake_uuid = "00000000-0000-0000-0000-000000000000"

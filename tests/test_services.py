@@ -1,6 +1,9 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from app.domains.workflows import services
+from app.domains.workflows.models import ExecutionStatus, WorkflowExecution
 from app.domains.workflows.schemas import WorkflowCreate, WorkflowStepCreate
 
 
@@ -128,3 +131,44 @@ async def test_trigger_workflow_without_idempotency_key_dispatches_each_time(
     await services.trigger_workflow(db_session, str(workflow.id), {}, redis_client)
 
     assert mock_celery_chain.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_trigger_workflow_creates_execution_and_step_execution_rows(
+    db_session, create_test_workflow, mock_celery_chain, redis_client
+):
+    """trigger_workflow doit créer l'historique (PENDING) avant même de dispatcher la
+    chain : c'est ce qui permet au worker de le retrouver, même en mode eager."""
+    workflow = await create_test_workflow(
+        name="Traced",
+        steps=[("Stripe", "https://stripe.example"), ("Slack", "https://slack.example")],
+    )
+    mock_celery_chain.return_value.apply_async.return_value.id = "task-traced"
+
+    task_id = await services.trigger_workflow(db_session, str(workflow.id), {}, redis_client)
+
+    executions = await services.list_executions(db_session, str(workflow.id))
+    assert len(executions) == 1
+    execution = executions[0]
+    assert execution.task_id == task_id
+    assert [se.name for se in execution.step_executions] == ["Stripe", "Slack"]
+    assert all(se.status == ExecutionStatus.PENDING for se in execution.step_executions)
+
+
+@pytest.mark.asyncio
+async def test_list_executions_orders_most_recent_first(db_session, create_test_workflow):
+    """created_at est généré côté DB (résolution à la seconde sur SQLite) : on le fixe
+    explicitement ici plutôt que de dispatcher deux exécutions coup sur coup, pour ne
+    pas dépendre d'un tri ambigu en cas d'égalité de timestamp."""
+    workflow = await create_test_workflow(name="Repeated")
+    now = datetime.now(timezone.utc)
+    older = WorkflowExecution(
+        workflow_id=workflow.id, task_id="task-older", created_at=now - timedelta(minutes=5)
+    )
+    newer = WorkflowExecution(workflow_id=workflow.id, task_id="task-newer", created_at=now)
+    db_session.add_all([older, newer])
+    await db_session.flush()
+
+    executions = await services.list_executions(db_session, str(workflow.id))
+
+    assert [e.task_id for e in executions] == ["task-newer", "task-older"]

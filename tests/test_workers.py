@@ -4,7 +4,18 @@ import pytest
 from app.domains.tasks.tasks import execute_workflow_step_task
 
 
-def test_execute_workflow_step_task_merges_response_into_context(mocker):
+@pytest.fixture(autouse=True)
+def mock_execution_tracking(mocker):
+    """Ces tests vérifient la logique HTTP de la tâche, pas la persistance en base
+    (couverte par tests/test_services.py et tests/test_onboarding_saas_workflow.py)."""
+    return {
+        "start": mocker.patch("app.domains.tasks.tasks.record_step_start"),
+        "success": mocker.patch("app.domains.tasks.tasks.record_step_success"),
+        "failure": mocker.patch("app.domains.tasks.tasks.record_step_failure"),
+    }
+
+
+def test_execute_workflow_step_task_merges_response_into_context(mocker, mock_execution_tracking):
     """Vérifie que le résultat JSON de l'étape est fusionné dans le contexte transmis."""
     mock_response = mocker.MagicMock()
     mock_response.status_code = 200
@@ -21,8 +32,11 @@ def test_execute_workflow_step_task_merges_response_into_context(mocker):
     result = execute_workflow_step_task.run(
         context={"event_type": "user_signup"},
         workflow_id="some-uuid",
+        execution_id="exec-uuid",
         step_name="Créer client Stripe",
         target_url="https://stripe.example/customers",
+        step_execution_id="step-exec-uuid",
+        is_last_step=True,
     )
 
     assert result == {
@@ -37,9 +51,13 @@ def test_execute_workflow_step_task_merges_response_into_context(mocker):
             "context": {"event_type": "user_signup"},
         },
     )
+    mock_execution_tracking["start"].assert_called_once_with("step-exec-uuid", "exec-uuid")
+    mock_execution_tracking["success"].assert_called_once_with(
+        "step-exec-uuid", "exec-uuid", {"customer_id": "cus_123"}, True
+    )
 
 
-def test_execute_workflow_step_task_falls_back_when_response_is_not_json(mocker):
+def test_execute_workflow_step_task_falls_back_when_response_is_not_json(mocker, mock_execution_tracking):
     """Un service tiers qui ne répond pas en JSON ne doit pas faire planter l'étape."""
     mock_response = mocker.MagicMock()
     mock_response.status_code = 204
@@ -53,13 +71,19 @@ def test_execute_workflow_step_task_falls_back_when_response_is_not_json(mocker)
     mocker.patch("httpx.Client", return_value=mock_client_instance)
 
     result = execute_workflow_step_task.run(
-        context={}, workflow_id="some-uuid", step_name="Notifier Slack", target_url="https://slack.example"
+        context={},
+        workflow_id="some-uuid",
+        execution_id="exec-uuid",
+        step_name="Notifier Slack",
+        target_url="https://slack.example",
+        step_execution_id="step-exec-uuid",
+        is_last_step=False,
     )
 
     assert result == {"Notifier Slack": {"status_code": 204}}
 
 
-def test_execute_workflow_step_task_propagates_http_error(mocker):
+def test_execute_workflow_step_task_propagates_http_error(mocker, mock_execution_tracking):
     """Vérifie que les erreurs HTTP (4xx/5xx) sont propagées pour déclencher le retry Celery."""
     mock_response = mocker.MagicMock()
     mock_response.status_code = 500
@@ -75,5 +99,13 @@ def test_execute_workflow_step_task_propagates_http_error(mocker):
 
     with pytest.raises(httpx.HTTPStatusError):
         execute_workflow_step_task.run(
-            context={}, workflow_id="some-uuid", step_name="Étape", target_url="https://example.com/hook"
+            context={},
+            workflow_id="some-uuid",
+            execution_id="exec-uuid",
+            step_name="Étape",
+            target_url="https://example.com/hook",
+            step_execution_id="step-exec-uuid",
+            is_last_step=False,
         )
+
+    mock_execution_tracking["failure"].assert_called_once()

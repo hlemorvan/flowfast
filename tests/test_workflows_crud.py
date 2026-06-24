@@ -74,3 +74,36 @@ async def test_get_workflow_returns_workflow_with_its_steps(async_client, create
     body = response.json()
     assert body["name"] == "Found Me"
     assert [s["name"] for s in body["steps"]] == ["Étape A", "Étape B"]
+
+
+@pytest.mark.asyncio
+async def test_list_executions_returns_404_when_workflow_not_found(async_client):
+    fake_uuid = "00000000-0000-0000-0000-000000000000"
+    response = await async_client.get(f"/api/v1/workflows/{fake_uuid}/executions")
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_list_executions_returns_history_after_trigger(
+    async_client, create_test_workflow, mock_celery_chain
+):
+    workflow = await create_test_workflow(
+        name="Traced via API",
+        steps=[("Stripe", "https://stripe.example"), ("Slack", "https://slack.example")],
+    )
+    mock_celery_chain.return_value.apply_async.return_value.id = "task-via-api"
+
+    trigger_response = await async_client.post(
+        f"/api/v1/workflows/{workflow.id}/trigger",
+        json={"event_type": "user_signup", "data": {}},
+    )
+    assert trigger_response.status_code == status.HTTP_202_ACCEPTED
+
+    response = await async_client.get(f"/api/v1/workflows/{workflow.id}/executions")
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert len(body) == 1
+    assert body[0]["task_id"] == "task-via-api"
+    assert body[0]["status"] == "pending"
+    assert [se["name"] for se in body[0]["step_executions"]] == ["Stripe", "Slack"]
