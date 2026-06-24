@@ -9,19 +9,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 # --- Stage 2 : Runtime ---
 FROM python:3.11-slim as runtime
 
 WORKDIR /app
 
-# Récupération des dépendances pré-compilées du stage précédent
-COPY --from=builder /root/.local /root/.local
+# Installation sous /usr/local (lisible par tout utilisateur), pas /root/.local :
+# le worker Celery tourne avec --uid=nobody, qui n'a pas accès à /root (mode 700).
+COPY --from=builder /usr/local /usr/local
 COPY . .
 
-# Mise à jour du PATH pour inclure les binaires installés de l'utilisateur (ex: uvicorn, celery)
-ENV PATH=/root/.local/bin:$PATH
 ENV PYTHONPATH=/app
 
 EXPOSE 8000
