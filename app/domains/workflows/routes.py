@@ -55,15 +55,15 @@ async def trigger_workflow(
     redis_client: Redis = Depends(get_redis),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    """Déclenche l'exécution asynchrone d'un workflow suite à un événement webhook.
+    """Déclenche l'exécution asynchrone du graphe d'étapes d'un workflow.
 
-    Répond immédiatement 202 Accepted avec l'identifiant de la tâche Celery.
-    Retourne 404 si le workflow n'existe pas, 409 s'il est désactivé.
-    Un en-tête Idempotency-Key permet de rejouer la même requête sans déclencher
-    deux fois l'exécution (le même task_id est alors renvoyé).
+    Répond immédiatement 202 Accepted avec l'identifiant de l'exécution (à consulter via
+    GET .../executions). Retourne 404 si le workflow n'existe pas, 409 s'il est désactivé
+    ou n'a aucune étape racine. Un en-tête Idempotency-Key permet de rejouer la même
+    requête sans redéclencher l'exécution (le même execution_id est alors renvoyé).
     """
     try:
-        task_id = await services.trigger_workflow(
+        execution_id = await services.trigger_workflow(
             db, workflow_id, payload.model_dump(), redis_client, idempotency_key
         )
     except services.WorkflowNotFoundError as exc:
@@ -75,4 +75,4 @@ async def trigger_workflow(
             status_code=status.HTTP_409_CONFLICT, detail="Workflow sans étape configurée"
         ) from exc
 
-    return {"status": "En cours de traitement", "task_id": task_id}
+    return {"status": "En cours de traitement", "execution_id": execution_id}

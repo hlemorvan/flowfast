@@ -47,14 +47,19 @@ async def ui_create_workflow(
         steps = [
             WorkflowStepCreate.model_validate(
                 {
+                    # Le formulaire ne permet pas de définir des edges/conditions
+                    # personnalisées (juste une chaîne linéaire) : la key n'a donc pas
+                    # besoin d'être saisie par l'utilisateur, un identifiant positionnel
+                    # suffit.
+                    "key": f"step_{index}",
                     "name": s_name,
                     "target_url": s_url,
                     "integration_type": s_type,
                     "config": json.loads(s_config) if s_config.strip() else {},
                 }
             )
-            for s_name, s_url, s_type, s_config in zip(
-                step_name, step_target_url, step_integration_type, step_config, strict=False
+            for index, (s_name, s_url, s_type, s_config) in enumerate(
+                zip(step_name, step_target_url, step_integration_type, step_config, strict=False)
             )
             if s_name.strip() and s_url.strip()
         ]

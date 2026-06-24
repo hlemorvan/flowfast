@@ -15,6 +15,10 @@ class ExecutionStatus(str, enum.Enum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    # Une étape jamais atteinte parce que la branche empruntée ne passait pas par elle
+    # (cf. WorkflowEdge/condition) - ne s'applique qu'aux WorkflowStepExecution, jamais
+    # à une WorkflowExecution dans son ensemble.
+    SKIPPED = "skipped"
 
 
 class IntegrationType(str, enum.Enum):
@@ -45,12 +49,17 @@ class Workflow(Base):
         cascade="all, delete-orphan",
         lazy="selectin",
     )
+    edges: Mapped[list["WorkflowEdge"]] = relationship(
+        back_populates="workflow",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
 
 
 class WorkflowStep(Base):
     __tablename__ = "workflow_steps"
     __table_args__ = (
-        UniqueConstraint("workflow_id", "position", name="uq_workflow_steps_workflow_position"),
+        UniqueConstraint("workflow_id", "key", name="uq_workflow_steps_workflow_key"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -59,10 +68,14 @@ class WorkflowStep(Base):
         default=uuid.uuid4
     )
     workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"), nullable=False)
+    # Identifiant stable référencé par les WorkflowEdge (from_step/to_step) - le graphe
+    # n'a pas d'ordre linéaire intrinsèque, donc "position" ne peut plus jouer ce rôle.
+    key: Mapped[str] = mapped_column(nullable=False)
     name: Mapped[str] = mapped_column(nullable=False)
     # URL appelée par le worker lors de l'exécution de cette étape
     target_url: Mapped[str] = mapped_column(nullable=False)
-    # Ordre d'exécution dans la chaîne (0 = première étape)
+    # Ordre d'affichage uniquement (création) - n'a plus d'incidence sur l'exécution,
+    # qui suit les arêtes du graphe à partir des étapes racines.
     position: Mapped[int] = mapped_column(nullable=False)
     integration_type: Mapped[IntegrationType] = mapped_column(
         SAEnum(IntegrationType, native_enum=False, length=20),
@@ -77,14 +90,38 @@ class WorkflowStep(Base):
     workflow: Mapped["Workflow"] = relationship(back_populates="steps")
 
 
+class WorkflowEdge(Base):
+    """Arête du graphe d'exécution : depuis from_step, va vers to_step si condition matche.
+
+    condition est un petit DSL stocké en JSON, cf. app.domains.workflows.schemas.EdgeCondition :
+    {"on": "success"|"failure"|"always"} ou {"on": "result", "field": "...", "equals": ...}.
+    """
+
+    __tablename__ = "workflow_edges"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"), nullable=False)
+    from_step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"), nullable=False)
+    to_step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"), nullable=False)
+    condition: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+    workflow: Mapped["Workflow"] = relationship(back_populates="edges")
+    from_step: Mapped["WorkflowStep"] = relationship(foreign_keys=[from_step_id], lazy="selectin")
+    to_step: Mapped["WorkflowStep"] = relationship(foreign_keys=[to_step_id], lazy="selectin")
+
+
 class WorkflowExecution(Base):
-    """Une exécution = un déclenchement de workflow (un task_id Celery racine)."""
+    """Une exécution = un déclenchement de workflow.
+
+    Pas de task_id Celery unique : le graphe peut démarrer plusieurs étapes racines en
+    parallèle et en dispatcher d'autres dynamiquement, donc il n'y a plus "une" tâche
+    terminale qui représenterait toute l'exécution. L'identifiant public est `id`.
+    """
 
     __tablename__ = "workflow_executions"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     workflow_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"), nullable=False)
-    task_id: Mapped[str] = mapped_column(nullable=False)
     status: Mapped[ExecutionStatus] = mapped_column(
         SAEnum(ExecutionStatus, native_enum=False, length=20),
         default=ExecutionStatus.PENDING,
@@ -108,8 +145,9 @@ class WorkflowStepExecution(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     execution_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_executions.id"), nullable=False)
     step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflow_steps.id"), nullable=False)
-    # Dénormalisé : on garde le nom/la position au moment de l'exécution, pour ne pas
-    # dépendre d'une étape qui pourrait être modifiée/supprimée plus tard.
+    # Dénormalisé : on garde la clé/le nom/la position au moment de l'exécution, pour ne
+    # pas dépendre d'une étape qui pourrait être modifiée/supprimée plus tard.
+    key: Mapped[str] = mapped_column(nullable=False)
     name: Mapped[str] = mapped_column(nullable=False)
     position: Mapped[int] = mapped_column(nullable=False)
     status: Mapped[ExecutionStatus] = mapped_column(

@@ -1,14 +1,14 @@
 from uuid import UUID
 
-from celery import chain
-from celery.canvas import Signature
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.domains.tasks.tasks import execute_workflow_step_task
+from app.domains.workflows.graph import compute_root_steps
 from app.domains.workflows.models import (
     Workflow,
+    WorkflowEdge,
     WorkflowExecution,
     WorkflowStep,
     WorkflowStepExecution,
@@ -27,15 +27,21 @@ class WorkflowInactiveError(Exception):
 
 
 class WorkflowHasNoStepsError(Exception):
-    """Levée quand un workflow n'a aucune étape à exécuter."""
+    """Levée quand un workflow n'a aucune étape à exécuter (ou aucune étape racine)."""
 
 
 async def create_workflow(db: AsyncSession, data: WorkflowCreate) -> Workflow:
-    """Crée et persiste un nouveau workflow et ses étapes, dans l'ordre fourni."""
+    """Crée et persiste un nouveau workflow, ses étapes et les edges du graphe."""
     workflow = Workflow(name=data.name, is_active=data.is_active)
+    # edges n'est jamais touché avant le flush ci-dessous (contrairement à steps, déjà
+    # peuplé par les .append() qui suivent) : sans cette init, le premier accès à
+    # workflow.edges *après* le flush déclencherait un lazy-load synchrone - interdit
+    # en async SQLAlchemy (cf. commentaire équivalent sur Workflow.steps).
+    workflow.edges = []
     for position, step in enumerate(data.steps):
         workflow.steps.append(
             WorkflowStep(
+                key=step.key,
                 name=step.name,
                 target_url=str(step.target_url),
                 position=position,
@@ -44,6 +50,18 @@ async def create_workflow(db: AsyncSession, data: WorkflowCreate) -> Workflow:
             )
         )
     db.add(workflow)
+    await db.flush()  # nécessaire pour obtenir les id des steps (référencés par les edges)
+
+    steps_by_key = {step.key: step for step in workflow.steps}
+    for edge in data.edges:
+        workflow.edges.append(
+            WorkflowEdge(
+                workflow_id=workflow.id,
+                from_step_id=steps_by_key[edge.from_step].id,
+                to_step_id=steps_by_key[edge.to_step].id,
+                condition=edge.condition.model_dump(exclude_none=True),
+            )
+        )
     await db.flush()
     return workflow
 
@@ -70,52 +88,6 @@ async def get_workflow(db: AsyncSession, workflow_id: str) -> Workflow | None:
     return result.scalar_one_or_none()
 
 
-def _build_step_chain(
-    workflow_id: str,
-    execution_id: str,
-    steps: list[WorkflowStep],
-    step_execution_ids: list[UUID],
-    initial_context: dict,
-) -> Signature:
-    """Construit (sans rien dispatcher) la Celery chain exécutant les étapes dans l'ordre.
-
-    La première étape reçoit explicitement initial_context ; pour les suivantes, c'est
-    Celery qui préfixe automatiquement le résultat de l'étape précédente comme premier
-    argument (sémantique standard d'une chain). execution_id et step_execution_ids
-    permettent à chaque tâche de tracer son propre statut en base.
-    """
-    last_index = len(steps) - 1
-    first_step = steps[0]
-    signatures = [
-        execute_workflow_step_task.s(
-            initial_context,
-            workflow_id,
-            execution_id,
-            first_step.name,
-            first_step.target_url,
-            first_step.integration_type.value,
-            first_step.config,
-            str(step_execution_ids[0]),
-            last_index == 0,
-        )
-    ]
-    for index in range(1, len(steps)):
-        step = steps[index]
-        signatures.append(
-            execute_workflow_step_task.s(
-                workflow_id,
-                execution_id,
-                step.name,
-                step.target_url,
-                step.integration_type.value,
-                step.config,
-                str(step_execution_ids[index]),
-                index == last_index,
-            )
-        )
-    return chain(*signatures)
-
-
 async def trigger_workflow(
     db: AsyncSession,
     workflow_id: str,
@@ -123,22 +95,23 @@ async def trigger_workflow(
     redis_client: Redis,
     idempotency_key: str | None = None,
 ) -> str:
-    """Valide l'existence et l'état du workflow, puis déclenche ses étapes via Celery.
+    """Valide l'existence et l'état du workflow, puis déclenche son graphe d'étapes.
 
-    Les étapes sont exécutées en séquence (Celery chain) : chaque étape est une tâche
-    distincte, avec son propre retry/backoff, et reçoit le contexte accumulé par les
-    étapes précédentes.
+    Contrairement à l'ancienne Celery chain linéaire, il n'y a pas une seule tâche
+    terminale : les étapes racines (sans edge entrante) démarrent en parallèle, et
+    chaque étape dispatche elle-même la suite selon ses edges sortantes et leur
+    condition (cf. app.domains.tasks.tasks / app.domains.tasks.orchestration).
 
     Si idempotency_key est fourni, un replay avec la même clé renvoie l'identifiant
-    de la chaîne déjà créée au lieu de redéclencher l'exécution (déduplication via Redis).
+    de l'exécution déjà créée au lieu de la redéclencher (déduplication via Redis).
 
     Raises:
         WorkflowNotFoundError: si aucun workflow ne correspond à workflow_id.
         WorkflowInactiveError: si le workflow existe mais est désactivé (is_active=False).
-        WorkflowHasNoStepsError: si le workflow n'a aucune étape configurée.
+        WorkflowHasNoStepsError: si le workflow n'a aucune étape, ou aucune étape racine.
 
     Returns:
-        L'identifiant de la tâche (dernière étape de la chaîne), ou réutilisé en cas de replay.
+        L'identifiant de l'exécution (WorkflowExecution.id), ou réutilisé en cas de replay.
     """
     workflow = await get_workflow(db, workflow_id)
     if not workflow:
@@ -148,46 +121,60 @@ async def trigger_workflow(
     if not workflow.steps:
         raise WorkflowHasNoStepsError(workflow_id)
 
+    roots = compute_root_steps(workflow.steps, workflow.edges)
+    if not roots:
+        raise WorkflowHasNoStepsError(workflow_id)
+
     redis_key = None
     if idempotency_key:
         redis_key = f"idempotency:{workflow_id}:{idempotency_key}"
         claimed = await redis_client.set(redis_key, "pending", nx=True, ex=IDEMPOTENCY_TTL_SECONDS)
         if not claimed:
-            existing_task_id = await redis_client.get(redis_key)
-            if existing_task_id and existing_task_id != "pending":
-                return existing_task_id
+            existing_execution_id = await redis_client.get(redis_key)
+            if existing_execution_id and existing_execution_id != "pending":
+                return existing_execution_id
 
-    execution = WorkflowExecution(workflow_id=workflow.id, task_id="pending")
+    execution = WorkflowExecution(workflow_id=workflow.id)
     db.add(execution)
     await db.flush()
 
-    step_executions = [
-        WorkflowStepExecution(
-            execution_id=execution.id, step_id=step.id, name=step.name, position=step.position
+    step_executions = {
+        step.id: WorkflowStepExecution(
+            execution_id=execution.id, step_id=step.id, key=step.key, name=step.name, position=step.position
         )
         for step in workflow.steps
-    ]
-    db.add_all(step_executions)
+    }
+    db.add_all(step_executions.values())
     await db.flush()
 
-    # Commit avant de dispatcher : le worker Celery écrit son statut via une connexion
-    # DB synchrone séparée (app.core.database_sync) et doit déjà voir ces lignes -
-    # y compris en mode task_always_eager, où la chain s'exécute *avant* qu'on revienne
-    # de cette fonction.
+    # Commit avant de dispatcher : le worker Celery écrit/lit via une connexion DB
+    # synchrone séparée (app.core.database_sync) et doit déjà voir ces lignes - y
+    # compris en mode task_always_eager, où la première étape s'exécute (et avance le
+    # graphe) *avant* qu'on revienne de cette fonction.
     await db.commit()
 
-    step_chain = _build_step_chain(
-        workflow_id, str(execution.id), workflow.steps, [se.id for se in step_executions], payload
-    )
-    async_result = step_chain.apply_async()
+    execution_id = str(execution.id)
+    await redis_client.set(f"flowfast:exec:{execution_id}:pending", len(roots), ex=IDEMPOTENCY_TTL_SECONDS)
 
-    execution.task_id = async_result.id
-    await db.commit()
+    for root in roots:
+        execute_workflow_step_task.apply_async(
+            args=[
+                payload,
+                workflow_id,
+                execution_id,
+                str(root.id),
+                root.name,
+                root.target_url,
+                root.integration_type.value,
+                root.config,
+                str(step_executions[root.id].id),
+            ]
+        )
 
     if redis_key:
-        await redis_client.set(redis_key, async_result.id, ex=IDEMPOTENCY_TTL_SECONDS)
+        await redis_client.set(redis_key, execution_id, ex=IDEMPOTENCY_TTL_SECONDS)
 
-    return async_result.id
+    return execution_id
 
 
 async def list_executions(db: AsyncSession, workflow_id: str) -> list[WorkflowExecution]:
