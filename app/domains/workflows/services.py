@@ -35,7 +35,13 @@ async def create_workflow(db: AsyncSession, data: WorkflowCreate) -> Workflow:
     workflow = Workflow(name=data.name, is_active=data.is_active)
     for position, step in enumerate(data.steps):
         workflow.steps.append(
-            WorkflowStep(name=step.name, target_url=str(step.target_url), position=position)
+            WorkflowStep(
+                name=step.name,
+                target_url=str(step.target_url),
+                position=position,
+                integration_type=step.integration_type,
+                config=step.config,
+            )
         )
     db.add(workflow)
     await db.flush()
@@ -87,6 +93,8 @@ def _build_step_chain(
             execution_id,
             first_step.name,
             first_step.target_url,
+            first_step.integration_type.value,
+            first_step.config,
             str(step_execution_ids[0]),
             last_index == 0,
         )
@@ -99,6 +107,8 @@ def _build_step_chain(
                 execution_id,
                 step.name,
                 step.target_url,
+                step.integration_type.value,
+                step.config,
                 str(step_execution_ids[index]),
                 index == last_index,
             )

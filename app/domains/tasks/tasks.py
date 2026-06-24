@@ -1,6 +1,7 @@
 # app/domains/tasks/tasks.py
 import httpx
 
+from app.domains.tasks.integrations import build_request
 from app.domains.workflows.execution_tracking import (
     record_step_failure,
     record_step_start,
@@ -32,10 +33,13 @@ def execute_workflow_step_task(
     execution_id: str,
     step_name: str,
     target_url: str,
+    integration_type: str,
+    config: dict,
     step_execution_id: str,
     is_last_step: bool,
 ) -> dict:
-    """Exécute une étape du workflow : POST vers target_url, fusionne le résultat dans le contexte.
+    """Exécute une étape du workflow via son connecteur (integrations.build_request),
+    fusionne le résultat dans le contexte.
 
     Une étape = une tâche Celery distincte : si elle échoue, seule cette étape est
     retentée (retry/backoff individuel), pas les étapes précédentes déjà exécutées
@@ -45,10 +49,11 @@ def execute_workflow_step_task(
     """
     record_step_start(step_execution_id, execution_id)
     try:
+        url, body, headers = build_request(
+            integration_type, target_url, config, workflow_id, step_name, context
+        )
         with httpx.Client(timeout=5.0) as client:
-            response = client.post(
-                target_url, json={"workflow_id": workflow_id, "step": step_name, "context": context}
-            )
+            response = client.post(url, json=body, headers=headers)
             response.raise_for_status()
         result = _safe_json(response)
     except Exception as exc:

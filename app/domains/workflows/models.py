@@ -17,6 +17,15 @@ class ExecutionStatus(str, enum.Enum):
     FAILED = "failed"
 
 
+class IntegrationType(str, enum.Enum):
+    """Connecteur utilisé pour exécuter l'étape - détermine comment la requête HTTP
+    est construite (cf. app.domains.tasks.integrations)."""
+
+    WEBHOOK = "webhook"
+    SLACK = "slack"
+    STRIPE = "stripe"
+
+
 class Workflow(Base):
     __tablename__ = "workflows"
 
@@ -55,6 +64,15 @@ class WorkflowStep(Base):
     target_url: Mapped[str] = mapped_column(nullable=False)
     # Ordre d'exécution dans la chaîne (0 = première étape)
     position: Mapped[int] = mapped_column(nullable=False)
+    integration_type: Mapped[IntegrationType] = mapped_column(
+        SAEnum(IntegrationType, native_enum=False, length=20),
+        default=IntegrationType.WEBHOOK,
+        nullable=False,
+    )
+    # Paramètres propres au connecteur (ex: {"channel": "#alerts"} pour Slack,
+    # {"operation": "create_customer"} pour Stripe) - validés à la création selon
+    # integration_type, cf. app.domains.workflows.schemas.
+    config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     workflow: Mapped["Workflow"] = relationship(back_populates="steps")
 
