@@ -25,7 +25,8 @@ def upgrade() -> None:
     sa.Column('workflow_id', sa.Uuid(), nullable=False),
     sa.Column('task_id', sa.String(), nullable=False),
     sa.Column('status', sa.Enum('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', name='executionstatus', native_enum=False, length=20), nullable=False),
-    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    # CURRENT_TIMESTAMP (pas now(), spécifique Postgres) : portable Postgres/SQLite.
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
     sa.ForeignKeyConstraint(['workflow_id'], ['workflows.id'], ),
     sa.PrimaryKeyConstraint('id')
     )
