@@ -54,37 +54,49 @@ Le projet adopte une structure modulaire par domaine d'activité pour faciliter 
 flowfast/
 ├── .github/workflows/ci.yml # Pipeline CI (lint, typecheck, tests + couverture)
 ├── alembic.ini               # Configuration Alembic (migrations DB)
-├── migrations/                # Migrations de schéma (versionnées, async)
+├── migrations/                # Migrations de schéma (versionnées, async + sync via batch mode)
 │   ├── env.py
 │   └── versions/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py              # Initialisation de l'application FastAPI
+│   ├── templates/           # Dashboard HTML (Jinja2, sans JS framework)
+│   ├── web/
+│   │   └── routes.py        # Dashboard /ui (list/create/trigger/historique)
 │   ├── core/                # Configurations globales, sécurité et DB
 │   │   ├── config.py
-│   │   ├── database.py      # Configuration session SQLAlchemy Async
-│   │   ├── redis.py         # Client Redis partagé (idempotence)
+│   │   ├── database.py      # Session SQLAlchemy async (API)
+│   │   ├── database_sync.py # Moteur SQLAlchemy sync (worker Celery)
+│   │   ├── redis.py         # Client Redis async (API, idempotence)
+│   │   ├── redis_sync.py    # Client Redis sync (worker, claim/compteur du graphe)
 │   │   └── security.py      # Dépendance d'authentification par clé API
 │   ├── domains/             # Logique métier par domaine
 │   │   ├── workflows/
-│   │   │   ├── models.py    # Modèles SQLAlchemy
-│   │   │   ├── schemas.py   # Modèles Pydantic (Input/Output)
-│   │   │   ├── routes.py    # Endpoints FastAPI
-│   │   │   └── services.py  # Logique métier pure
+│   │   │   ├── models.py              # Modèles SQLAlchemy (Workflow/Step/Edge/Execution)
+│   │   │   ├── schemas.py             # Modèles Pydantic (Input/Output, DSL de condition)
+│   │   │   ├── routes.py              # Endpoints FastAPI
+│   │   │   ├── services.py            # Logique métier pure (création, trigger, lecture)
+│   │   │   ├── graph.py                # Logique pure du graphe (conditions, racines)
+│   │   │   └── execution_tracking.py  # Lecture/écriture sync (worker) du statut
 │   │   └── tasks/
-│   │       └── tasks.py     # Définitions des tâches Celery
+│   │       ├── tasks.py          # Task Celery auto-dispatchante
+│   │       ├── orchestration.py  # Avance le graphe après chaque étape (claim/compteur Redis)
+│   │       └── integrations.py   # Catalogue de connecteurs (webhook/Slack/Stripe)
 │   └── workers/
 │       └── celery_app.py    # Configuration de l'instance Celery
-├── tests/                   # Suite de tests (48 tests, ~94% de couverture)
+├── tests/                   # Suite de tests (100+ tests, >95% de couverture)
 │   ├── conftest.py          # Fixtures Pytest (DB async, Redis fake, client)
 │   ├── features/            # Scénarios BDD en Gherkin (pytest-bdd)
 │   │   └── workflow_trigger.feature
 │   ├── step_defs/           # Steps Python associés aux scénarios Gherkin
 │   ├── test_api.py          # Tests d'intégration API
-│   ├── test_onboarding_saas_workflow.py  # Démo multi-étapes (Celery chain, eager mode)
+│   ├── test_onboarding_saas_workflow.py  # Démo multi-étapes + branchement (eager mode)
+│   ├── test_graph.py         # Logique pure du graphe (conditions, racines)
+│   ├── test_orchestration.py # advance_workflow() : fan-out, fan-in, finalisation
 │   ├── test_security.py     # Tests d'authentification par clé API
 │   ├── test_workflows_crud.py
-│   └── test_workers.py      # Tests unitaires des tâches Celery
+│   ├── test_web_routes.py   # Tests du dashboard HTML
+│   └── test_workers.py      # Tests unitaires de la task Celery
 ├── docker-compose.yml       # Orchestration locale du cluster
 ├── Dockerfile               # Build multi-stage optimisé pour Python
 ├── Makefile                 # install / test / coverage / lint / migrate / docker
@@ -137,7 +149,7 @@ async def trigger_workflow(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     try:
-        task_id = await services.trigger_workflow(
+        execution_id = await services.trigger_workflow(
             db, workflow_id, payload.model_dump(), redis_client, idempotency_key
         )
     except services.WorkflowNotFoundError as exc:
@@ -145,69 +157,74 @@ async def trigger_workflow(
     except services.WorkflowInactiveError as exc:
         raise HTTPException(status_code=409, detail="Workflow désactivé") from exc
 
-    return {"status": "En cours de traitement", "task_id": task_id}
+    return {"status": "En cours de traitement", "execution_id": execution_id}
 ----
 
-La déduplication d'idempotence repose sur un `SET ... NX EX` Redis (clé `idempotency:{workflow_id}:{idempotency_key}`) : la première requête réserve la clé et déclenche la tâche Celery, tout replay ultérieur avec la même clé renvoie le `task_id` déjà émis sans redéclencher l'action.
+La déduplication d'idempotence repose sur un `SET ... NX EX` Redis (clé `idempotency:{workflow_id}:{idempotency_key}`) : la première requête réserve la clé et déclenche les étapes racines du graphe, tout replay ultérieur avec la même clé renvoie l'`execution_id` déjà émis sans redéclencher l'action.
 
-=== 4.3. Workflows Multi-Étapes (Celery chain)
+=== 4.3. Workflows Multi-Étapes et Branchement Conditionnel (Graphe Celery dynamique)
 
-Un `Workflow` n'est plus une URL unique : c'est une séquence ordonnée d'étapes (`WorkflowStep`), chacune appelant son propre `target_url`. Les étapes sont exécutées dans l'ordre via une **Celery chain** : chaque étape est une tâche distincte, avec son propre retry/backoff — si l'étape 3 échoue, seule elle est retentée, les étapes 1 et 2 déjà exécutées avec succès ne sont jamais rejouées. C'est important dès qu'une étape n'est pas idempotente (ex : ne pas refacturer un client Stripe parce qu'une notification Slack a échoué plus loin dans la séquence).
+Un `Workflow` n'est pas une séquence figée : c'est un graphe orienté (DAG). Chaque étape (`WorkflowStep`) a une clé stable (`key`) référencée par des `WorkflowEdge` (`from_step` → `to_step` + `condition`), pas une simple position dans une liste. Une condition est l'une de :
 
-Le résultat de chaque étape est fusionné dans un *contexte* transmis à l'étape suivante (Celery prépend automatiquement le résultat de la tâche précédente comme premier argument de la suivante — c'est la sémantique standard d'une chain) :
+- `{"on": "always"}` : suivie quoi qu'il arrive (équivalent du `trigger_rule=all_done` d'Airflow).
+- `{"on": "success"}` / `{"on": "failure"}` : selon l'issue de l'étape source.
+- `{"on": "result", "field": "...", "equals": ...}` : selon une valeur du résultat JSON renvoyé par l'étape (ex : router selon `result["status"]`).
+
+Une **Celery chain classique ne peut pas exprimer ça** : son canvas est construit *avant* l'exécution, alors que la prochaine étape dépend du résultat de la précédente. La tâche se dispatche donc elle-même : après avoir exécuté son connecteur, elle demande au graphe quelles edges sortantes matchent (`app/domains/tasks/orchestration.advance_workflow`) et lance directement (`apply_async`) chacune des étapes suivantes :
 
 [source,python]
 ----
-# app/domains/tasks/tasks.py
-@celery_app.task(
-    bind=True,
-    max_retries=5,
-    default_retry_delay=2,
-    autoretry_for=(httpx.RequestError,),
-    retry_backoff=True,  # Multiplie le délai par 2 à chaque échec (2s, 4s, 8s, 16s...)
-    retry_backoff_max=60
-)
-def execute_workflow_step_task(self, context: dict, workflow_id: str, step_name: str, target_url: str) -> dict:
-    """Exécute une étape : POST vers target_url, fusionne le résultat dans le contexte."""
-    with httpx.Client(timeout=5.0) as client:
-        response = client.post(target_url, json={"workflow_id": workflow_id, "step": step_name, "context": context})
-        response.raise_for_status()
-
-    return {**context, step_name: _safe_json(response)}
+# app/domains/tasks/tasks.py (simplifié)
+@celery_app.task(bind=True, max_retries=5)
+def execute_workflow_step_task(self, context, workflow_id, execution_id, step_id, step_name,
+                                target_url, integration_type, config, step_execution_id):
+    record_step_start(step_execution_id, execution_id)
+    try:
+        url, body, headers = build_request(integration_type, target_url, config, workflow_id, step_name, context)
+        with httpx.Client(timeout=5.0) as client:
+            response = client.post(url, json=body, headers=headers)
+            response.raise_for_status()
+        result = _safe_json(response)
+    except RETRYABLE_EXCEPTIONS as exc:
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc, countdown=get_exponential_backoff_interval(...))
+        return _finish_and_advance(execution_id, workflow_id, step_id, step_name, context, error=str(exc))
+    except Exception as exc:
+        return _finish_and_advance(execution_id, workflow_id, step_id, step_name, context, error=str(exc))
+    return _finish_and_advance(execution_id, workflow_id, step_id, step_name, context, result=result)
 ----
 
-[source,python]
-----
-# app/domains/workflows/services.py
-def _build_step_chain(workflow_id: str, steps: list[WorkflowStep], initial_context: dict) -> Signature:
-    """Construit (sans rien dispatcher) la chain exécutant les étapes dans l'ordre."""
-    first_step, *remaining_steps = steps
-    signatures = [
-        execute_workflow_step_task.s(initial_context, workflow_id, first_step.name, first_step.target_url)
-    ]
-    signatures += [
-        execute_workflow_step_task.s(workflow_id, step.name, step.target_url) for step in remaining_steps
-    ]
-    return chain(*signatures)
-----
+Un échec définitif **ne fait plus planter tout le run** : la branche `failure`/`always` est prise normalement (ex : "si le paiement échoue, notifier le support" est un chemin attendu, pas une exception). Le retry/backoff reste individuel par étape, exactement comme avant.
 
-=== 4.4. Exemple Concret : Onboarding SaaS en 3 Étapes
+**Fan-out / Fan-in.** Si une étape a plusieurs edges sortantes qui matchent, elles partent toutes en parallèle (vrai fan-out). Si une étape a plusieurs parents (un point de convergence), un `SETNX` Redis réserve son exécution : la première branche qui arrive la déclenche, les suivantes ne la relancent pas une seconde fois (*OR-join* — pas d'attente que tous les parents arrivent, c'est un choix de scope assumé face à un vrai AND-join). Un compteur Redis suit le nombre de tâches en vol pour l'exécution (incrémenté à chaque nouveau dispatch, décrémenté quand une tâche finit) : quand il atteint zéro, plus rien n'est en cours — l'exécution est finalisée, et les étapes jamais atteintes passent à `SKIPPED` (pas `PENDING` pour toujours).
 
-Le cas d'usage qui a motivé ce design : à l'inscription d'un client, exécuter dans l'ordre *créer le client Stripe* → *créer le workspace en base interne* → *notifier l'équipe sur Slack*, sans jamais risquer de refacturer Stripe si Slack tombe en panne.
+Les cycles sont rejetés *à la création* du workflow (parcours en profondeur, blanc/gris/noir) : un graphe avec un cycle ne terminerait jamais.
+
+=== 4.4. Exemple Concret : Onboarding SaaS avec Branchement sur Échec de Paiement
+
+Le cas d'usage qui a motivé ce design : à l'inscription d'un client, charger sa carte puis soit *créer le workspace* (paiement accepté) soit *notifier l'équipe support* (paiement refusé) — jamais les deux, et jamais de workspace créé pour un client qui n'a pas payé.
 
 [source,json]
 ----
 {
   "name": "Onboarding SaaS",
   "steps": [
-    {"name": "Créer client Stripe", "target_url": "https://api.stripe.com/v1/customers"},
-    {"name": "Créer workspace", "target_url": "https://internal.flowfast.io/workspaces"},
-    {"name": "Notifier Slack", "target_url": "https://hooks.slack.com/services/..."}
+    {"key": "charge", "name": "Charger la carte", "target_url": "https://api.stripe.com/v1/customers",
+     "integration_type": "stripe", "config": {"operation": "create_customer"}},
+    {"key": "workspace", "name": "Créer workspace", "target_url": "https://internal.flowfast.io/workspaces"},
+    {"key": "notify_failure", "name": "Notifier le support", "target_url": "https://hooks.slack.com/services/...",
+     "integration_type": "slack", "config": {"channel": "#paiements-echoues"}}
+  ],
+  "edges": [
+    {"from_step": "charge", "to_step": "workspace", "condition": {"on": "success"}},
+    {"from_step": "charge", "to_step": "notify_failure", "condition": {"on": "failure"}}
   ]
 }
 ----
 
-Ce scénario exact est couvert par un test dédié (`tests/test_onboarding_saas_workflow.py`) qui exécute la chain pour de vrai via le mode `task_always_eager` de Celery (synchrone, sans broker — seuls les appels HTTP sortants sont mockés), et vérifie que le contexte final accumule bien le résultat des 3 étapes dans l'ordre.
+Si `edges` est omis (et qu'il y a plusieurs steps), les steps sont reliées linéairement avec des edges `always` - c'est le comportement par défaut pour un workflow simple, sans rien à configurer.
+
+Ce scénario exact (succès *et* échec) est couvert par des tests dédiés (`tests/test_onboarding_saas_workflow.py`) qui exécutent le graphe pour de vrai via le mode `task_always_eager` de Celery (synchrone, sans broker — seuls les appels HTTP sortants sont mockés), et vérifient que la branche non prise reste bien `SKIPPED`.
 
 ---
 
@@ -224,20 +241,20 @@ from httpx import AsyncClient
 from fastapi import status
 
 @pytest.mark.asyncio
-async def test_trigger_workflow_success(async_client: AsyncClient, mock_celery_delay, create_test_workflow):
+async def test_trigger_workflow_success(async_client: AsyncClient, mock_execute_step_task, create_test_workflow):
     """Vérifie que l'API valide la requête et répond 202 sans bloquer."""
     workflow = await create_test_workflow(name="Test Workflow")
     payload = {"event_type": "user_signup", "data": {"email": "test@flowfast.io"}}
-    
+
     response = await async_client.post(
         f"/api/v1/workflows/{workflow.id}/trigger",
         json=payload
     )
-    
+
     assert response.status_code == status.HTTP_202_ACCEPTED
     assert response.json()["status"] == "En cours de traitement"
-    assert "task_id" in response.json()
-    mock_celery_delay.assert_called_once()
+    assert "execution_id" in response.json()
+    mock_execute_step_task.apply_async.assert_called_once()
 ----
 
 === 5.2. Scénarios BDD (pytest-bdd)
@@ -388,7 +405,7 @@ Un pipeline GitHub Actions (`.github/workflows/ci.yml`) s'exécute sur chaque pu
 
 Tous les endpoints du domaine `workflows` exigent un en-tête `X-API-Key` valide (clé configurée via `API_KEY` dans `.env`) ; une clé absente ou invalide renvoie `401 Unauthorized`.
 
-L'endpoint de déclenchement accepte en plus un en-tête `Idempotency-Key` optionnel : un replay avec la même clé ne redéclenche pas l'exécution Celery et renvoie le `task_id` déjà émis.
+L'endpoint de déclenchement accepte en plus un en-tête `Idempotency-Key` optionnel : un replay avec la même clé ne redéclenche pas l'exécution et renvoie l'`execution_id` déjà émis.
 
 == 9. Générer le pdf de cette Documentation
 
@@ -414,14 +431,14 @@ curl -X 'POST' \
   "name": "Onboarding SaaS",
   "is_active": true,
   "steps": [
-    {"name": "Créer client Stripe", "target_url": "https://api.tierce-party.com/stripe-webhook"},
-    {"name": "Créer workspace", "target_url": "https://api.tierce-party.com/workspace-webhook"},
-    {"name": "Notifier Slack", "target_url": "https://api.tierce-party.com/slack-webhook"}
+    {"key": "stripe", "name": "Créer client Stripe", "target_url": "https://api.tierce-party.com/stripe-webhook"},
+    {"key": "workspace", "name": "Créer workspace", "target_url": "https://api.tierce-party.com/workspace-webhook"},
+    {"key": "slack", "name": "Notifier Slack", "target_url": "https://api.tierce-party.com/slack-webhook"}
   ]
 }'
 ----
 
-La réponse `201 Created` renvoie l'objet workflow créé (avec ses 3 étapes, dans l'ordre), dont l'`id` (UUID) est utilisé à l'étape suivante.
+`edges` est omis ici : les 3 steps sont reliées linéairement (edges `always`) dans l'ordre de la liste - voir 4.4 pour un exemple avec branchement explicite. La réponse `201 Created` renvoie l'objet workflow créé (steps + edges), dont l'`id` (UUID) est utilisé à l'étape suivante.
 
 === 10.2. Étape 2 : Ingestion de l'Événement (Déclenchement du Webhook)
 
@@ -446,7 +463,7 @@ curl -X 'POST' \
 }'
 ----
 
-L'en-tête `Idempotency-Key` est optionnel : en le rejouant à l'identique, un second appel renverrait le même `task_id` sans redéclencher l'exécution.
+L'en-tête `Idempotency-Key` est optionnel : en le rejouant à l'identique, un second appel renverrait le même `execution_id` sans redéclencher l'exécution.
 
 === 10.3. Étape 3 : Comportement de la Couche Ingestion (FastAPI)
 
@@ -456,18 +473,18 @@ Grâce à la nature asynchrone de l'API, le serveur valide la structure des donn
 ----
 {
   "status": "En cours de traitement",
-  "task_id": "d3b07384-d113-4956-a5db-c38a39c9f0c2"
+  "execution_id": "d3b07384-d113-4956-a5db-c38a39c9f0c2"
 }
 ----
 
-Ce comportement garantit le non-blocage et la disponibilité maximale de l'application amont.
+Ce comportement garantit le non-blocage et la disponibilité maximale de l'application amont. `execution_id` (et non un `task_id` Celery) est l'identifiant à retenir : un graphe peut démarrer plusieurs étapes racines en parallèle et en dispatcher d'autres dynamiquement, il n'y a plus "une" tâche terminale qui représenterait toute l'exécution. Consultez son détail (statut par étape, y compris `skipped`) via `GET /api/v1/workflows/{id}/executions`.
 
 === 10.4. Étape 4 : Supervision du Traitement de Fond (Celery & Flower)
 
 Le cycle de vie et le statut de l'exécution de la tâche en arrière-plan peuvent être suivis via deux canaux :
 
 1. **Via le tableau de bord de supervision (Flower)** : Accédez à `http://localhost:5555` pour observer les métriques d'exécution en temps réel et confirmer la transition de la tâche vers l'état `SUCCESS`.
-2. **Via les journaux d'exécution (Logs) du cluster** : Inspectez la sortie standard du worker pour valider le traitement séquentiel des 3 étapes (une tâche Celery par étape, chaînées) :
+2. **Via les journaux d'exécution (Logs) du cluster** : Inspectez la sortie standard du worker pour valider le traitement des étapes (une tâche Celery par étape, chacune dispatchant elle-même les étapes suivantes selon les edges qui matchent) :
 
 [source,text]
 ----
@@ -485,4 +502,6 @@ worker-1  | [2026-06-24 17:35:11,490: INFO/ForkPoolWorker-1] Task ...execute_wor
 ====
 **Validation des Politiques de Résilience :**
 Pour tester le comportement du système en mode dégradé, configurez une étape dont le `target_url` pointe vers un domaine volontairement inaccessible (ex: `https://api.invalid-domain-test.com/webhook`) puis déclenchez le workflow. Les logs du worker mettront en évidence les tentatives successives de réexécution appliquées par notre politique d'__Exponential Backoff__ sur *cette seule étape* (retries espacés de 2s, 4s, 8s...) — les étapes précédentes, déjà exécutées avec succès, ne sont jamais rejouées.
+
+**Validation du Branchement :** configurez un workflow avec une edge `{"on": "failure"}` depuis une étape dont le `target_url` répond délibérément en 4xx/5xx (un budget de retry épuisé, ou une erreur non retryable comme un 402). `GET .../executions` doit montrer cette étape en `failed`, la branche "failure" en `succeeded`, et la branche "success" jamais empruntée en `skipped` — jamais `pending` indéfiniment.
 ====

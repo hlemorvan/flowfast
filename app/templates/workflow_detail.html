@@ -10,11 +10,11 @@
 
   <h2>Étapes</h2>
   <table>
-    <thead><tr><th>#</th><th>Nom</th><th>Connecteur</th><th>URL</th><th>Config</th></tr></thead>
+    <thead><tr><th>Clé</th><th>Nom</th><th>Connecteur</th><th>URL</th><th>Config</th></tr></thead>
     <tbody>
       {% for step in workflow.steps %}
       <tr>
-        <td>{{ step.position }}</td>
+        <td><code>{{ step.key }}</code></td>
         <td>{{ step.name }}</td>
         <td><code>{{ step.integration_type.value }}</code></td>
         <td>{{ step.target_url }}</td>
@@ -23,6 +23,24 @@
       {% endfor %}
     </tbody>
   </table>
+
+  <h2>Graphe</h2>
+  {% if workflow.edges %}
+  <table>
+    <thead><tr><th>De</th><th>Vers</th><th>Condition</th></tr></thead>
+    <tbody>
+      {% for edge in workflow.edges %}
+      <tr>
+        <td><code>{{ edge.from_step.key }}</code></td>
+        <td><code>{{ edge.to_step.key }}</code></td>
+        <td><code>{{ edge.condition }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">Une seule étape, pas d'edge.</p>
+  {% endif %}
 
   <h2>Déclencher</h2>
   <form method="post" action="/ui/workflows/{{ workflow.id }}/trigger">
@@ -33,13 +51,13 @@
 
   <h2>Historique d'exécution</h2>
   <table>
-    <thead><tr><th>Démarré</th><th>Statut</th><th>Task ID</th><th>Étapes</th></tr></thead>
+    <thead><tr><th>Démarré</th><th>Statut</th><th>Execution ID</th><th>Étapes</th></tr></thead>
     <tbody>
       {% for execution in executions %}
       <tr>
         <td>{{ execution.created_at }}</td>
         <td><span class="badge badge-{{ execution.status.value }}">{{ execution.status.value }}</span></td>
-        <td><code>{{ execution.task_id }}</code></td>
+        <td><code>{{ execution.id }}</code></td>
         <td>
           {% for step_execution in execution.step_executions %}
             <span class="badge badge-{{ step_execution.status.value }}" title="{{ step_execution.error or '' }}">
