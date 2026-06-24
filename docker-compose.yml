@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: flowfast
+      POSTGRES_PASSWORD: secret_password
+      POSTGRES_DB: flowfast_db
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  api:
+    build: .
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app  # <-- AJOUT CRUCIAL : synchronise ton code local avec le conteneur
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flowfast:secret_password@postgres/flowfast_db
+      - REDIS_URL=redis://redis:6379/0
+      - API_KEY=${API_KEY:-dev-secret-key}
+    depends_on:
+      - postgres
+      - redis
+
+  worker:
+    build: .
+    command: celery -A app.workers.celery_app worker --loglevel=info --uid=nobody
+    volumes:
+      - .:/app  # <-- AJOUT CRUCIAL : le worker doit aussi avoir le code à jour
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flowfast:secret_password@postgres/flowfast_db
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      - redis
+
+  dashboard:
+    image: mher/flower
+    ports:
+      - "5555:5555"
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
