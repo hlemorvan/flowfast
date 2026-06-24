@@ -3,6 +3,7 @@ import uuid
 import pytest
 from pydantic import ValidationError
 
+from app.domains.workflows.models import IntegrationType
 from app.domains.workflows.schemas import (
     WebhookPayload,
     WorkflowCreate,
@@ -50,6 +51,8 @@ def test_workflow_response_reads_orm_attributes():
         name = "Créer client Stripe"
         target_url = "https://example.com/hook"
         position = 0
+        integration_type = IntegrationType.WEBHOOK
+        config: dict = {}
 
     class FakeOrmWorkflow:
         id = uuid.uuid4()
@@ -62,3 +65,39 @@ def test_workflow_response_reads_orm_attributes():
     assert response.is_active is True
     assert response.steps[0].name == "Créer client Stripe"
     assert response.steps[0].target_url == "https://example.com/hook"
+
+
+def test_workflow_step_create_defaults_to_webhook_integration():
+    step = WorkflowStepCreate(name="Étape", target_url="https://example.com/hook")
+    assert step.integration_type == IntegrationType.WEBHOOK
+    assert step.config == {}
+
+
+def test_workflow_step_create_accepts_valid_slack_config():
+    step = WorkflowStepCreate(
+        name="Notifier Slack",
+        target_url="https://hooks.slack.example/x",
+        integration_type=IntegrationType.SLACK,
+        config={"channel": "#alerts"},
+    )
+    assert step.config == {"channel": "#alerts"}
+
+
+def test_workflow_step_create_rejects_stripe_config_without_operation():
+    with pytest.raises(ValidationError):
+        WorkflowStepCreate(
+            name="Créer client Stripe",
+            target_url="https://api.stripe.com/v1/customers",
+            integration_type=IntegrationType.STRIPE,
+            config={},
+        )
+
+
+def test_workflow_step_create_rejects_unknown_config_keys_for_integration_type():
+    with pytest.raises(ValidationError):
+        WorkflowStepCreate(
+            name="Étape",
+            target_url="https://example.com/hook",
+            integration_type=IntegrationType.WEBHOOK,
+            config={"unexpected": "value"},
+        )

@@ -35,6 +35,8 @@ def test_execute_workflow_step_task_merges_response_into_context(mocker, mock_ex
         execution_id="exec-uuid",
         step_name="Créer client Stripe",
         target_url="https://stripe.example/customers",
+        integration_type="webhook",
+        config={},
         step_execution_id="step-exec-uuid",
         is_last_step=True,
     )
@@ -50,6 +52,7 @@ def test_execute_workflow_step_task_merges_response_into_context(mocker, mock_ex
             "step": "Créer client Stripe",
             "context": {"event_type": "user_signup"},
         },
+        headers={},
     )
     mock_execution_tracking["start"].assert_called_once_with("step-exec-uuid", "exec-uuid")
     mock_execution_tracking["success"].assert_called_once_with(
@@ -76,6 +79,8 @@ def test_execute_workflow_step_task_falls_back_when_response_is_not_json(mocker,
         execution_id="exec-uuid",
         step_name="Notifier Slack",
         target_url="https://slack.example",
+        integration_type="webhook",
+        config={},
         step_execution_id="step-exec-uuid",
         is_last_step=False,
     )
@@ -104,8 +109,41 @@ def test_execute_workflow_step_task_propagates_http_error(mocker, mock_execution
             execution_id="exec-uuid",
             step_name="Étape",
             target_url="https://example.com/hook",
+            integration_type="webhook",
+            config={},
             step_execution_id="step-exec-uuid",
             is_last_step=False,
         )
 
     mock_execution_tracking["failure"].assert_called_once()
+
+
+def test_execute_workflow_step_task_dispatches_to_slack_connector(mocker, mock_execution_tracking):
+    """Une étape integration_type=slack doit poster {"channel", "text"}, pas le payload générique."""
+    mock_response = mocker.MagicMock()
+    mock_response.status_code = 200
+    mock_response.raise_for_status = mocker.MagicMock()
+    mock_response.json.return_value = {"ok": True}
+
+    mock_client_instance = mocker.MagicMock()
+    mock_client_instance.post.return_value = mock_response
+    mock_client_instance.__enter__.return_value = mock_client_instance
+    mocker.patch("httpx.Client", return_value=mock_client_instance)
+
+    execute_workflow_step_task.run(
+        context={"event_type": "user_signup"},
+        workflow_id="some-uuid",
+        execution_id="exec-uuid",
+        step_name="Notifier Slack",
+        target_url="https://hooks.slack.example/T000/B000/xxx",
+        integration_type="slack",
+        config={"channel": "#onboarding"},
+        step_execution_id="step-exec-uuid",
+        is_last_step=True,
+    )
+
+    mock_client_instance.post.assert_called_once_with(
+        "https://hooks.slack.example/T000/B000/xxx",
+        json={"channel": "#onboarding", "text": "[Notifier Slack] {'event_type': 'user_signup'}"},
+        headers={},
+    )

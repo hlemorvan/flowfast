@@ -23,7 +23,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
 from app.domains.workflows import services
-from app.domains.workflows.models import ExecutionStatus, Workflow, WorkflowStep
+from app.domains.workflows.models import ExecutionStatus, IntegrationType, Workflow, WorkflowStep
 from app.workers.celery_app import celery_app
 
 
@@ -99,7 +99,7 @@ async def test_onboarding_saas_workflow_chains_steps_and_persists_execution_hist
         "https://slack.example/webhook": {"ok": True},
     }
 
-    def fake_post(url, json):
+    def fake_post(url, json, headers=None):
         mock_response = mocker.MagicMock()
         mock_response.status_code = 200
         mock_response.raise_for_status = mocker.MagicMock()
@@ -204,9 +204,18 @@ async def test_onboarding_saas_workflow_marks_execution_failed_on_step_error(
 def test_build_step_chain_preserves_step_order():
     """La construction de la chain (sans exécution) place les étapes dans l'ordre attendu."""
     steps = [
-        WorkflowStep(name="Stripe", target_url="https://a", position=0),
-        WorkflowStep(name="DB interne", target_url="https://b", position=1),
-        WorkflowStep(name="Slack", target_url="https://c", position=2),
+        WorkflowStep(
+            name="Stripe", target_url="https://a", position=0,
+            integration_type=IntegrationType.STRIPE, config={"operation": "create_customer"},
+        ),
+        WorkflowStep(
+            name="DB interne", target_url="https://b", position=1,
+            integration_type=IntegrationType.WEBHOOK, config={},
+        ),
+        WorkflowStep(
+            name="Slack", target_url="https://c", position=2,
+            integration_type=IntegrationType.SLACK, config={"channel": "#general"},
+        ),
     ]
     step_execution_ids = ["se-0", "se-1", "se-2"]
 
@@ -216,7 +225,12 @@ def test_build_step_chain_preserves_step_order():
 
     assert len(result.tasks) == 3
     assert result.tasks[0].args == (
-        {"event_type": "user_signup"}, "wf-1", "exec-1", "Stripe", "https://a", "se-0", False
+        {"event_type": "user_signup"}, "wf-1", "exec-1", "Stripe", "https://a",
+        "stripe", {"operation": "create_customer"}, "se-0", False,
     )
-    assert result.tasks[1].args == ("wf-1", "exec-1", "DB interne", "https://b", "se-1", False)
-    assert result.tasks[2].args == ("wf-1", "exec-1", "Slack", "https://c", "se-2", True)
+    assert result.tasks[1].args == (
+        "wf-1", "exec-1", "DB interne", "https://b", "webhook", {}, "se-1", False
+    )
+    assert result.tasks[2].args == (
+        "wf-1", "exec-1", "Slack", "https://c", "slack", {"channel": "#general"}, "se-2", True
+    )
