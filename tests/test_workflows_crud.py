@@ -9,8 +9,8 @@ async def test_create_workflow_returns_201_with_created_payload(async_client):
         json={
             "name": "Onboarding SaaS",
             "steps": [
-                {"name": "Créer client Stripe", "target_url": "https://stripe.example/customers"},
-                {"name": "Notifier Slack", "target_url": "https://slack.example/webhook"},
+                {"key": "charge", "name": "Créer client Stripe", "target_url": "https://stripe.example/customers"},
+                {"key": "notify", "name": "Notifier Slack", "target_url": "https://slack.example/webhook"},
             ],
         },
     )
@@ -22,13 +22,17 @@ async def test_create_workflow_returns_201_with_created_payload(async_client):
     assert "id" in body
     assert [s["name"] for s in body["steps"]] == ["Créer client Stripe", "Notifier Slack"]
     assert [s["position"] for s in body["steps"]] == [0, 1]
+    # Pas d'edges fournies : reliées linéairement (comportement historique de la chain)
+    assert [(e["from_step"], e["to_step"], e["condition"]) for e in body["edges"]] == [
+        ("charge", "notify", {"on": "always"})
+    ]
 
 
 @pytest.mark.asyncio
 async def test_create_workflow_rejects_invalid_step_url(async_client):
     response = await async_client.post(
         "/api/v1/workflows",
-        json={"name": "Sync CRM", "steps": [{"name": "Étape", "target_url": "not-a-url"}]},
+        json={"name": "Sync CRM", "steps": [{"key": "a", "name": "Étape", "target_url": "not-a-url"}]},
     )
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
@@ -85,25 +89,25 @@ async def test_list_executions_returns_404_when_workflow_not_found(async_client)
 
 @pytest.mark.asyncio
 async def test_list_executions_returns_history_after_trigger(
-    async_client, create_test_workflow, mock_celery_chain
+    async_client, create_test_workflow, mock_execute_step_task
 ):
     workflow = await create_test_workflow(
         name="Traced via API",
         steps=[("Stripe", "https://stripe.example"), ("Slack", "https://slack.example")],
     )
-    mock_celery_chain.return_value.apply_async.return_value.id = "task-via-api"
 
     trigger_response = await async_client.post(
         f"/api/v1/workflows/{workflow.id}/trigger",
         json={"event_type": "user_signup", "data": {}},
     )
     assert trigger_response.status_code == status.HTTP_202_ACCEPTED
+    execution_id = trigger_response.json()["execution_id"]
 
     response = await async_client.get(f"/api/v1/workflows/{workflow.id}/executions")
 
     assert response.status_code == status.HTTP_200_OK
     body = response.json()
     assert len(body) == 1
-    assert body[0]["task_id"] == "task-via-api"
+    assert body[0]["id"] == execution_id
     assert body[0]["status"] == "pending"
     assert [se["name"] for se in body[0]["step_executions"]] == ["Stripe", "Slack"]

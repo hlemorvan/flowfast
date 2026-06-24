@@ -1,14 +1,15 @@
-"""Reproduit le cas d'usage motivant du multi-étapes : onboarding SaaS.
+"""Reproduit le cas d'usage motivant du graphe : onboarding SaaS avec branchement.
 
-Stripe (création client) -> DB interne (création workspace) -> Slack (notification),
-chaque étape recevant le contexte accumulé par les étapes précédentes. La chaîne est
-exécutée pour de vrai via le mode `task_always_eager` de Celery (synchrone, sans broker),
-seuls les appels HTTP sortants sont mockés.
+Stripe (création client) -> si succès, créer le workspace puis notifier Slack ;
+si échec, notifier directement Slack côté échec. Le graphe est exécuté pour de vrai
+via le mode `task_always_eager` de Celery (synchrone, sans broker), seuls les appels
+HTTP sortants sont mockés.
 
-Le worker écrit son statut d'exécution (WorkflowExecution/WorkflowStepExecution) via une
-connexion DB *synchrone* séparée (app.core.database_sync) de celle de l'API (asynchrone).
-Pour que les deux se voient dans ce test, elles pointent vers le même fichier SQLite
-temporaire plutôt que vers deux ":memory:" indépendants (qui ne partagent rien entre eux).
+Le worker écrit/lit via une connexion DB *synchrone* (app.core.database_sync) et un
+client Redis *synchrone* (app.core.redis_sync), séparés des équivalents async utilisés
+par l'API. Pour que tout se voie depuis ce test, la DB pointe vers un fichier SQLite
+partagé (deux ":memory:" ne partageraient rien) et Redis vers un unique FakeServer
+partagé entre le client sync et le client async (cf. fakeredis.FakeServer).
 """
 
 import tempfile
@@ -16,6 +17,7 @@ import tempfile
 import httpx
 import pytest
 import pytest_asyncio
+from fakeredis import FakeRedis, FakeServer
 from fakeredis import aioredis as fakeredis_aioredis
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -23,8 +25,18 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
 from app.domains.workflows import services
-from app.domains.workflows.models import ExecutionStatus, IntegrationType, Workflow, WorkflowStep
+from app.domains.workflows.models import ExecutionStatus, Workflow, WorkflowEdge, WorkflowStep
 from app.workers.celery_app import celery_app
+
+
+def _step(key: str, name: str, target_url: str, position: int) -> WorkflowStep:
+    return WorkflowStep(key=key, name=name, target_url=target_url, position=position)
+
+
+def _edge(workflow_id, from_step_id, to_step_id, on: str) -> WorkflowEdge:
+    return WorkflowEdge(
+        workflow_id=workflow_id, from_step_id=from_step_id, to_step_id=to_step_id, condition={"on": on}
+    )
 
 
 @pytest.fixture
@@ -60,8 +72,8 @@ class SharedFileDb:
 @pytest_asyncio.fixture
 async def shared_file_db(mocker):
     """DB SQLite sur fichier temporaire, partagée entre la session async (API/test) et
-    le moteur sync patché (écritures du worker) : un ":memory:" par moteur ne serait
-    pas visible de l'autre côté.
+    le moteur sync patché (lectures/écritures du worker) : un ":memory:" par moteur ne
+    serait pas visible de l'autre côté.
     """
     with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
         async_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp.name}")
@@ -70,7 +82,11 @@ async def shared_file_db(mocker):
 
         sync_engine = create_engine(f"sqlite:///{tmp.name}")
         sync_session_local = sessionmaker(bind=sync_engine, expire_on_commit=False)
+        # Deux modules différents font chacun `from ... import SyncSessionLocal` : un
+        # patch sur app.core.database_sync ne les atteindrait pas, il faut patcher
+        # chaque binding local séparément.
         mocker.patch("app.domains.workflows.execution_tracking.SyncSessionLocal", sync_session_local)
+        mocker.patch("app.domains.tasks.orchestration.SyncSessionLocal", sync_session_local)
 
         async_session_local = async_sessionmaker(
             bind=async_engine, class_=AsyncSession, expire_on_commit=False
@@ -83,15 +99,22 @@ async def shared_file_db(mocker):
 
 
 @pytest_asyncio.fixture
-async def redis_client():
-    client = fakeredis_aioredis.FakeRedis(decode_responses=True)
-    yield client
-    await client.aclose()
+async def shared_redis(mocker):
+    """Même principe que shared_file_db, pour Redis : le compteur de tâches en vol et
+    les claims de dédup sont écrits par le worker (client sync) et lus/initialisés par
+    l'API (client async) - un FakeServer partagé fait que les deux voient les mêmes données.
+    """
+    server = FakeServer()
+    sync_client = FakeRedis(server=server, decode_responses=True)
+    async_client = fakeredis_aioredis.FakeRedis(server=server, decode_responses=True)
+    mocker.patch("app.domains.tasks.orchestration.sync_redis_client", sync_client)
+    yield async_client
+    await async_client.aclose()
 
 
 @pytest.mark.asyncio
 async def test_onboarding_saas_workflow_chains_steps_and_persists_execution_history(
-    mocker, eager_celery, shared_file_db, redis_client
+    mocker, eager_celery, shared_file_db, shared_redis
 ):
     responses_by_url = {
         "https://stripe.example/customers": {"customer_id": "cus_123"},
@@ -113,18 +136,25 @@ async def test_onboarding_saas_workflow_chains_steps_and_persists_execution_hist
 
     db = shared_file_db.db
     workflow = Workflow(name="Onboarding SaaS")
+    workflow.edges = []
     workflow.steps = [
-        WorkflowStep(name="Créer client Stripe", target_url="https://stripe.example/customers", position=0),
-        WorkflowStep(name="Créer workspace", target_url="https://internal.example/workspaces", position=1),
-        WorkflowStep(name="Notifier Slack", target_url="https://slack.example/webhook", position=2),
+        _step("charge", "Créer client Stripe", "https://stripe.example/customers", 0),
+        _step("workspace", "Créer workspace", "https://internal.example/workspaces", 1),
+        _step("notify", "Notifier Slack", "https://slack.example/webhook", 2),
     ]
     db.add(workflow)
+    await db.flush()
+    by_key = {s.key: s for s in workflow.steps}
+    workflow.edges = [
+        _edge(workflow.id, by_key["charge"].id, by_key["workspace"].id, "always"),
+        _edge(workflow.id, by_key["workspace"].id, by_key["notify"].id, "always"),
+    ]
     await db.flush()
     await db.commit()
     workflow_id = str(workflow.id)
 
-    task_id = await services.trigger_workflow(
-        db, workflow_id, {"event_type": "user_signup"}, redis_client
+    execution_id = await services.trigger_workflow(
+        db, workflow_id, {"event_type": "user_signup"}, shared_redis
     )
 
     # Session neuve pour relire : comme une vraie requête GET /executions le ferait,
@@ -133,7 +163,7 @@ async def test_onboarding_saas_workflow_chains_steps_and_persists_execution_hist
         executions = await services.list_executions(read_session, workflow_id)
     assert len(executions) == 1
     execution = executions[0]
-    assert execution.task_id == task_id
+    assert str(execution.id) == execution_id
     assert execution.status == ExecutionStatus.SUCCEEDED
 
     steps_by_name = {se.name: se for se in execution.step_executions}
@@ -145,7 +175,7 @@ async def test_onboarding_saas_workflow_chains_steps_and_persists_execution_hist
     assert steps_by_name["Notifier Slack"].result == {"ok": True}
     assert all(se.started_at is not None and se.finished_at is not None for se in execution.step_executions)
 
-    # Les 3 appels ont bien eu lieu, dans l'ordre des positions des étapes
+    # Les 3 appels ont bien eu lieu, dans l'ordre du graphe
     called_urls = [call.args[0] for call in mock_client_instance.post.call_args_list]
     assert called_urls == [
         "https://stripe.example/customers",
@@ -155,36 +185,56 @@ async def test_onboarding_saas_workflow_chains_steps_and_persists_execution_hist
 
 
 @pytest.mark.asyncio
-async def test_onboarding_saas_workflow_marks_execution_failed_on_step_error(
-    mocker, eager_celery, shared_file_db, redis_client
+async def test_onboarding_saas_workflow_branches_on_payment_failure(
+    mocker, eager_celery, shared_file_db, shared_redis
 ):
-    """Si une étape échoue définitivement (retries épuisés), l'exécution est marquée FAILED
-    et les étapes suivantes ne sont jamais lancées (chain Celery, pas une suite de tâches indépendantes)."""
-    mock_response = mocker.MagicMock()
-    mock_response.status_code = 500
-    mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
-        "Server Error", request=mocker.MagicMock(), response=mock_response
-    )
+    """Le coeur du branchement : si Stripe échoue, on suit l'edge "failure" (notifier
+    l'échec) au lieu de l'edge "success" (créer le workspace) - les deux chemins ne
+    s'exécutent jamais en même temps, et le chemin non pris reste SKIPPED."""
+    responses_by_url = {
+        "https://internal.example/workspaces": {"workspace_id": "wks_456"},
+        "https://slack.example/failure": {"ok": True},
+    }
+
+    def fake_post(url, json, headers=None):
+        if url == "https://stripe.example/customers":
+            mock_response = mocker.MagicMock()
+            mock_response.status_code = 402
+            mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+                "Payment Required", request=mocker.MagicMock(), response=mock_response
+            )
+            return mock_response
+        mock_response = mocker.MagicMock()
+        mock_response.status_code = 200
+        mock_response.raise_for_status = mocker.MagicMock()
+        mock_response.json.return_value = responses_by_url[url]
+        return mock_response
+
     mock_client_instance = mocker.MagicMock()
-    mock_client_instance.post.return_value = mock_response
+    mock_client_instance.post.side_effect = fake_post
     mock_client_instance.__enter__.return_value = mock_client_instance
     mocker.patch("httpx.Client", return_value=mock_client_instance)
-    # httpx.HTTPStatusError n'est pas dans autoretry_for (httpx.RequestError) : elle se
-    # propage immédiatement, sans retry, comme le ferait une vraie erreur 500 définitive.
 
     db = shared_file_db.db
-    workflow = Workflow(name="Onboarding cassé")
+    workflow = Workflow(name="Onboarding avec branchement")
+    workflow.edges = []
     workflow.steps = [
-        WorkflowStep(name="Créer client Stripe", target_url="https://stripe.example/customers", position=0),
-        WorkflowStep(name="Notifier Slack", target_url="https://slack.example/webhook", position=1),
+        _step("charge", "Charger la carte", "https://stripe.example/customers", 0),
+        _step("workspace", "Créer workspace", "https://internal.example/workspaces", 1),
+        _step("notify_failure", "Notifier échec", "https://slack.example/failure", 2),
     ]
     db.add(workflow)
+    await db.flush()
+    by_key = {s.key: s for s in workflow.steps}
+    workflow.edges = [
+        _edge(workflow.id, by_key["charge"].id, by_key["workspace"].id, "success"),
+        _edge(workflow.id, by_key["charge"].id, by_key["notify_failure"].id, "failure"),
+    ]
     await db.flush()
     await db.commit()
     workflow_id = str(workflow.id)
 
-    with pytest.raises(httpx.HTTPStatusError):
-        await services.trigger_workflow(db, workflow_id, {"event_type": "user_signup"}, redis_client)
+    await services.trigger_workflow(db, workflow_id, {"event_type": "user_signup"}, shared_redis)
 
     async with shared_file_db.fresh_session() as read_session:
         executions = await services.list_executions(read_session, workflow_id)
@@ -192,45 +242,12 @@ async def test_onboarding_saas_workflow_marks_execution_failed_on_step_error(
     assert execution.status == ExecutionStatus.FAILED
 
     steps_by_name = {se.name: se for se in execution.step_executions}
-    assert steps_by_name["Créer client Stripe"].status == ExecutionStatus.FAILED
-    assert steps_by_name["Créer client Stripe"].error
-    # La chain s'arrête à la première erreur : l'étape suivante n'a jamais démarré
-    assert steps_by_name["Notifier Slack"].status == ExecutionStatus.PENDING
+    assert steps_by_name["Charger la carte"].status == ExecutionStatus.FAILED
+    error = steps_by_name["Charger la carte"].error
+    assert "402" in error or "Payment Required" in error
+    assert steps_by_name["Notifier échec"].status == ExecutionStatus.SUCCEEDED
+    # La branche "success" n'a jamais démarré : ni exécutée, ni en attente pour toujours
+    assert steps_by_name["Créer workspace"].status == ExecutionStatus.SKIPPED
 
-    called_urls = [call.args[0] for call in mock_client_instance.post.call_args_list]
-    assert called_urls == ["https://stripe.example/customers"]
-
-
-def test_build_step_chain_preserves_step_order():
-    """La construction de la chain (sans exécution) place les étapes dans l'ordre attendu."""
-    steps = [
-        WorkflowStep(
-            name="Stripe", target_url="https://a", position=0,
-            integration_type=IntegrationType.STRIPE, config={"operation": "create_customer"},
-        ),
-        WorkflowStep(
-            name="DB interne", target_url="https://b", position=1,
-            integration_type=IntegrationType.WEBHOOK, config={},
-        ),
-        WorkflowStep(
-            name="Slack", target_url="https://c", position=2,
-            integration_type=IntegrationType.SLACK, config={"channel": "#general"},
-        ),
-    ]
-    step_execution_ids = ["se-0", "se-1", "se-2"]
-
-    result = services._build_step_chain(
-        "wf-1", "exec-1", steps, step_execution_ids, {"event_type": "user_signup"}
-    )
-
-    assert len(result.tasks) == 3
-    assert result.tasks[0].args == (
-        {"event_type": "user_signup"}, "wf-1", "exec-1", "Stripe", "https://a",
-        "stripe", {"operation": "create_customer"}, "se-0", False,
-    )
-    assert result.tasks[1].args == (
-        "wf-1", "exec-1", "DB interne", "https://b", "webhook", {}, "se-1", False
-    )
-    assert result.tasks[2].args == (
-        "wf-1", "exec-1", "Slack", "https://c", "slack", {"channel": "#general"}, "se-2", True
-    )
+    called_urls = {call.args[0] for call in mock_client_instance.post.call_args_list}
+    assert called_urls == {"https://stripe.example/customers", "https://slack.example/failure"}

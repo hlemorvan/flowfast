@@ -28,7 +28,7 @@ async def test_list_workflows_accepts_correct_api_key(async_client):
 
 
 @pytest.mark.asyncio
-async def test_trigger_workflow_requires_api_key(async_client, mock_celery_chain, create_test_workflow):
+async def test_trigger_workflow_requires_api_key(async_client, mock_execute_step_task, create_test_workflow):
     workflow = await create_test_workflow(name="Secured")
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client_without_key:
@@ -38,4 +38,4 @@ async def test_trigger_workflow_requires_api_key(async_client, mock_celery_chain
         )
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
-    mock_celery_chain.assert_not_called()
+    mock_execute_step_task.apply_async.assert_not_called()

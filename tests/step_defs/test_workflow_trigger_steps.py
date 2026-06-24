@@ -65,7 +65,9 @@ async def _trigger_via_http(world: dict, event_type: str):
                 is_active=world["workflow_is_active"],
             )
             workflow.steps.append(
-                WorkflowStep(name="Étape unique", target_url="https://example.com/hook", position=0)
+                WorkflowStep(
+                    key="step_0", name="Étape unique", target_url="https://example.com/hook", position=0
+                )
             )
             session.add(workflow)
             await session.flush()
@@ -88,11 +90,10 @@ async def _trigger_via_http(world: dict, event_type: str):
 
 @when(parsers.parse('je déclenche ce workflow avec l\'événement "{event_type}"'))
 def when_trigger_workflow(world, event_type, mocker):
-    mock_chain = mocker.patch("app.domains.workflows.services.chain")
-    mock_chain.return_value.apply_async.return_value.id = "bdd-task-id"
+    mock_task = mocker.patch("app.domains.workflows.services.execute_workflow_step_task")
 
     world["response"] = asyncio.run(_trigger_via_http(world, event_type))
-    world["mock_celery_chain"] = mock_chain
+    world["mock_execute_step_task"] = mock_task
 
 
 @then(parsers.parse("la réponse a le statut {status_code:d}"))
@@ -102,9 +103,9 @@ def then_status_code(world, status_code):
 
 @then("une tâche Celery est déclenchée")
 def then_celery_called(world):
-    world["mock_celery_chain"].return_value.apply_async.assert_called_once()
+    world["mock_execute_step_task"].apply_async.assert_called_once()
 
 
 @then("aucune tâche Celery n'est déclenchée")
 def then_celery_not_called(world):
-    world["mock_celery_chain"].assert_not_called()
+    world["mock_execute_step_task"].apply_async.assert_not_called()

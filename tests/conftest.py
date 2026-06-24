@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.redis import get_redis
-from app.domains.workflows.models import Workflow, WorkflowStep
+from app.domains.workflows.models import Workflow, WorkflowEdge, WorkflowStep
 from app.main import app
 
 # Moteur SQLite asynchrone en mémoire, recréé pour chaque test pour garantir l'isolation
@@ -57,25 +57,56 @@ async def async_client(db_session, redis_client) -> AsyncGenerator[AsyncClient, 
     app.dependency_overrides.clear()
 
 @pytest.fixture
-def mock_celery_chain(mocker):
-    """Mock du constructeur Celery `chain` pour ne jamais toucher un vrai broker Redis."""
-    mock_chain = mocker.patch("app.domains.workflows.services.chain")
-    mock_chain.return_value.apply_async.return_value.id = "mocked-task-id"
-    return mock_chain
+def mock_execute_step_task(mocker):
+    """Empêche tout dispatch Celery réel (broker Redis) lors d'un trigger : on vérifie
+    juste que apply_async a été appelé (et avec quoi), pas l'exécution réelle de la task."""
+    return mocker.patch("app.domains.workflows.services.execute_workflow_step_task")
 
 @pytest_asyncio.fixture
 async def create_test_workflow(db_session):
-    """Fixture d'aide pour générer rapidement un workflow (et ses étapes) en base."""
+    """Fixture d'aide pour générer rapidement un workflow (et ses étapes) en base.
+
+    Sans edges explicites, relie les steps linéairement (edges "always"), comme le ferait
+    WorkflowCreate sans le paramètre edges - pratique pour les tests qui ne testent pas le
+    branchement lui-même.
+    """
     async def _create(
         name: str,
         is_active: bool = True,
         steps: list[tuple[str, str]] | None = None,
+        edges: list[tuple[str, str, dict]] | None = None,
     ) -> Workflow:
         steps = steps or [("Étape unique", "https://example.com/webhook")]
         wf = Workflow(name=name, is_active=is_active)
+        # Touché avant le flush, comme steps ci-dessous : sinon le premier accès à
+        # wf.edges *après* le flush déclencherait un lazy-load synchrone, interdit en
+        # async SQLAlchemy (cf. le même fix dans services.create_workflow).
+        wf.edges = []
         for position, (step_name, target_url) in enumerate(steps):
-            wf.steps.append(WorkflowStep(name=step_name, target_url=target_url, position=position))
+            wf.steps.append(
+                WorkflowStep(key=f"step_{position}", name=step_name, target_url=target_url, position=position)
+            )
         db_session.add(wf)
+        await db_session.flush()
+
+        steps_by_key = {step.key: step for step in wf.steps}
+        if edges is not None:
+            for from_key, to_key, condition in edges:
+                wf.edges.append(
+                    WorkflowEdge(
+                        workflow_id=wf.id,
+                        from_step_id=steps_by_key[from_key].id,
+                        to_step_id=steps_by_key[to_key].id,
+                        condition=condition,
+                    )
+                )
+        elif len(wf.steps) > 1:
+            for a, b in zip(wf.steps, wf.steps[1:], strict=False):
+                wf.edges.append(
+                    WorkflowEdge(
+                        workflow_id=wf.id, from_step_id=a.id, to_step_id=b.id, condition={"on": "always"}
+                    )
+                )
         await db_session.flush()
         return wf
     return _create

@@ -96,7 +96,7 @@ async def test_ui_workflow_detail_shows_steps_and_redirects_when_missing(async_c
 
 @pytest.mark.asyncio
 async def test_ui_trigger_workflow_redirects_back_to_detail(
-    async_client, create_test_workflow, mock_celery_chain
+    async_client, create_test_workflow, mock_execute_step_task
 ):
     workflow = await create_test_workflow(name="Déclenché via UI")
     response = await async_client.post(
@@ -106,12 +106,12 @@ async def test_ui_trigger_workflow_redirects_back_to_detail(
     )
     assert response.status_code == status.HTTP_303_SEE_OTHER
     assert response.headers["location"] == f"/ui/workflows/{workflow.id}"
-    mock_celery_chain.return_value.apply_async.assert_called_once()
+    mock_execute_step_task.apply_async.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_ui_trigger_inactive_workflow_redirects_with_error(
-    async_client, create_test_workflow, mock_celery_chain
+    async_client, create_test_workflow, mock_execute_step_task
 ):
     workflow = await create_test_workflow(name="Inactif via UI", is_active=False)
     response = await async_client.post(
@@ -121,12 +121,12 @@ async def test_ui_trigger_inactive_workflow_redirects_with_error(
     )
     assert response.status_code == status.HTTP_303_SEE_OTHER
     assert response.headers["location"].startswith(f"/ui/workflows/{workflow.id}?error=")
-    mock_celery_chain.assert_not_called()
+    mock_execute_step_task.apply_async.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_ui_trigger_workflow_invalid_json_data_redirects_with_error(
-    async_client, create_test_workflow, mock_celery_chain
+    async_client, create_test_workflow, mock_execute_step_task
 ):
     workflow = await create_test_workflow(name="Bad payload via UI")
     response = await async_client.post(
@@ -136,4 +136,4 @@ async def test_ui_trigger_workflow_invalid_json_data_redirects_with_error(
     )
     assert response.status_code == status.HTTP_303_SEE_OTHER
     assert response.headers["location"].startswith(f"/ui/workflows/{workflow.id}?error=")
-    mock_celery_chain.assert_not_called()
+    mock_execute_step_task.apply_async.assert_not_called()
