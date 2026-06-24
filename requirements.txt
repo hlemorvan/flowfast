@@ -20,6 +20,7 @@ pytest-mock==3.14.0
 pytest-cov==5.0.0
 fakeredis==2.23.3
 pytest-bdd==8.1.0
+pytest-playwright==0.8.0
 
 # Outils de Lint / Typage
 ruff==0.5.5

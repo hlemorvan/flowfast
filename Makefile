@@ -5,7 +5,7 @@ PYTHON := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 COVERAGE_MIN := 90
 
-.PHONY: help venv install build up down logs run worker test bdd coverage lint typecheck migrate migrate-create clean
+.PHONY: help venv install build up down logs run worker test test-browser bdd coverage lint typecheck migrate migrate-create clean
 
 help: ## Affiche cette aide
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | sort
@@ -40,6 +40,10 @@ test: install ## Exécute la suite de tests unitaires (sans rapport de couvertur
 
 bdd: install ## Exécute uniquement les scénarios BDD (Gherkin / pytest-bdd)
 	$(PYTHON) -m pytest tests/step_defs -v
+
+test-browser: install ## Tests Playwright (vrai navigateur) - run séparé, cf. pyproject.toml
+	$(VENV)/bin/playwright install --with-deps chromium
+	$(PYTHON) -m pytest -v -m browser tests/test_ui_browser.py
 
 coverage: install ## Exécute les tests et vérifie la couverture (échoue sous 90%)
 	$(PYTHON) -m pytest -v \

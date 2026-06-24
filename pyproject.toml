@@ -1,6 +1,15 @@
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
 testpaths = ["tests"]
+markers = [
+    "browser: tests Playwright (vrai navigateur) - exclus du run par défaut, cf. `make test-browser`",
+]
+# pytest-playwright (sync, garde une event loop active sur le thread principal pour
+# toute la session) entre en conflit avec pytest-asyncio (strict) dès qu'ils tournent
+# dans la même session : tout test async planterait après le premier test "browser".
+# On les isole donc dans leur propre run (make test-browser / make coverage restent
+# 100% async-only et n'installent pas de navigateur).
+addopts = "-m 'not browser'"
 
 [tool.coverage.run]
 source = ["app"]

@@ -42,3 +42,28 @@ jobs:
         run: |
           alembic upgrade head
           alembic downgrade base
+
+  browser-tests:
+    runs-on: ubuntu-latest
+    # Job séparé : pytest-playwright (sync, garde une event loop sur le thread
+    # principal pour toute la session) entre en conflit avec pytest-asyncio (strict)
+    # dans une même session pytest - cf. pyproject.toml. Pas bloquant pour les autres
+    # jobs, installation du navigateur a un coût qu'on isole ici.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Chromium (Playwright)
+        run: playwright install --with-deps chromium
+
+      - name: Tests navigateur (dashboard /ui)
+        run: pytest -v -m browser tests/test_ui_browser.py
