@@ -1,0 +1,126 @@
+from uuid import UUID
+
+from celery import chain
+from celery.canvas import Signature
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+
+from app.domains.tasks.tasks import execute_workflow_step_task
+from app.domains.workflows.models import Workflow, WorkflowStep
+from app.domains.workflows.schemas import WorkflowCreate
+
+IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
+
+
+class WorkflowNotFoundError(Exception):
+    """Levée quand aucun workflow ne correspond à l'identifiant fourni."""
+
+
+class WorkflowInactiveError(Exception):
+    """Levée quand le workflow existe mais est désactivé (is_active=False)."""
+
+
+class WorkflowHasNoStepsError(Exception):
+    """Levée quand un workflow n'a aucune étape à exécuter."""
+
+
+async def create_workflow(db: AsyncSession, data: WorkflowCreate) -> Workflow:
+    """Crée et persiste un nouveau workflow et ses étapes, dans l'ordre fourni."""
+    workflow = Workflow(name=data.name, is_active=data.is_active)
+    for position, step in enumerate(data.steps):
+        workflow.steps.append(
+            WorkflowStep(name=step.name, target_url=str(step.target_url), position=position)
+        )
+    db.add(workflow)
+    await db.flush()
+    return workflow
+
+
+async def list_workflows(db: AsyncSession) -> list[Workflow]:
+    """Liste l'ensemble des workflows enregistrés."""
+    result = await db.execute(select(Workflow).order_by(Workflow.name))
+    return list(result.scalars().all())
+
+
+async def get_workflow(db: AsyncSession, workflow_id: str) -> Workflow | None:
+    """Récupère un workflow par son identifiant.
+
+    Retourne None si workflow_id n'est pas un UUID valide ou si aucun
+    workflow ne correspond en base.
+    """
+    try:
+        # Validation du format UUID avant de requêter la DB
+        uuid_obj = UUID(workflow_id)
+    except ValueError:
+        return None
+
+    result = await db.execute(select(Workflow).where(Workflow.id == uuid_obj))
+    return result.scalar_one_or_none()
+
+
+def _build_step_chain(workflow_id: str, steps: list[WorkflowStep], initial_context: dict) -> Signature:
+    """Construit (sans rien dispatcher) la Celery chain exécutant les étapes dans l'ordre.
+
+    La première étape reçoit explicitement initial_context ; pour les suivantes, c'est
+    Celery qui préfixe automatiquement le résultat de l'étape précédente comme premier
+    argument (sémantique standard d'une chain).
+    """
+    first_step, *remaining_steps = steps
+    signatures = [
+        execute_workflow_step_task.s(initial_context, workflow_id, first_step.name, first_step.target_url)
+    ]
+    signatures += [
+        execute_workflow_step_task.s(workflow_id, step.name, step.target_url) for step in remaining_steps
+    ]
+    return chain(*signatures)
+
+
+async def trigger_workflow(
+    db: AsyncSession,
+    workflow_id: str,
+    payload: dict,
+    redis_client: Redis,
+    idempotency_key: str | None = None,
+) -> str:
+    """Valide l'existence et l'état du workflow, puis déclenche ses étapes via Celery.
+
+    Les étapes sont exécutées en séquence (Celery chain) : chaque étape est une tâche
+    distincte, avec son propre retry/backoff, et reçoit le contexte accumulé par les
+    étapes précédentes.
+
+    Si idempotency_key est fourni, un replay avec la même clé renvoie l'identifiant
+    de la chaîne déjà créée au lieu de redéclencher l'exécution (déduplication via Redis).
+
+    Raises:
+        WorkflowNotFoundError: si aucun workflow ne correspond à workflow_id.
+        WorkflowInactiveError: si le workflow existe mais est désactivé (is_active=False).
+        WorkflowHasNoStepsError: si le workflow n'a aucune étape configurée.
+
+    Returns:
+        L'identifiant de la tâche (dernière étape de la chaîne), ou réutilisé en cas de replay.
+    """
+    workflow = await get_workflow(db, workflow_id)
+    if not workflow:
+        raise WorkflowNotFoundError(workflow_id)
+    if not workflow.is_active:
+        raise WorkflowInactiveError(workflow_id)
+    if not workflow.steps:
+        raise WorkflowHasNoStepsError(workflow_id)
+
+    redis_key = None
+    if idempotency_key:
+        redis_key = f"idempotency:{workflow_id}:{idempotency_key}"
+        claimed = await redis_client.set(redis_key, "pending", nx=True, ex=IDEMPOTENCY_TTL_SECONDS)
+        if not claimed:
+            existing_task_id = await redis_client.get(redis_key)
+            if existing_task_id and existing_task_id != "pending":
+                return existing_task_id
+
+    step_chain = _build_step_chain(workflow_id, workflow.steps, payload)
+    async_result = step_chain.apply_async()
+
+    if redis_key:
+        await redis_client.set(redis_key, async_result.id, ex=IDEMPOTENCY_TTL_SECONDS)
+
+    return async_result.id
