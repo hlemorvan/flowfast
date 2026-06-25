@@ -8,7 +8,9 @@
 :source-highlighter: coderay
 :numbered:
 
-FlowFast est un moteur d'exécution d'arrière-plan conçu pour interconnecter des applications web et automatiser des tâches répétitives basées sur des événements, à l'image d'un Zapier ou d'un Make auto-hébergé. 
+image:https://img.shields.io/badge/license-GPLv3-blue.svg[License: GPLv3, link=LICENSE]
+
+FlowFast est un moteur d'exécution d'arrière-plan conçu pour interconnecter des applications web et automatiser des tâches répétitives basées sur des événements, à l'image d'un Zapier ou d'un Make auto-hébergé.
 
 L'application expose une API capable de recevoir des flux massifs de données (via Webhooks), de valider les charges utiles, et d'exécuter des suites d'actions complexes (notifications, requêtes API tierces, transformations de données) sans jamais bloquer ou ralentir l'utilisateur final.
 
@@ -507,3 +509,7 @@ Pour tester le comportement du système en mode dégradé, configurez une étape
 
 **Validation du Branchement :** configurez un workflow avec une edge `{"on": "failure"}` depuis une étape dont le `target_url` répond délibérément en 4xx/5xx (un budget de retry épuisé, ou une erreur non retryable comme un 402). `GET .../executions` doit montrer cette étape en `failed`, la branche "failure" en `succeeded`, et la branche "success" jamais empruntée en `skipped` — jamais `pending` indéfiniment.
 ====
+
+== 11. Licence
+
+Ce projet est distribué sous licence link:LICENSE[GNU General Public License v3.0 (GPLv3)]. Vous êtes libre de l'utiliser, l'étudier, le modifier et le redistribuer, à condition de conserver cette même licence pour les versions dérivées.
