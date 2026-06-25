@@ -10,6 +10,8 @@
 
 image:https://img.shields.io/badge/license-GPLv3-blue.svg[License: GPLv3, link=LICENSE]
 
+image:https://github.com/hlemorvan/flowfast/actions/workflows/ci.yml/badge.svg[CI,link=https://github.com/hlemorvan/flowfast/actions/workflows/ci.yml]
+
 FlowFast est un moteur d'exécution d'arrière-plan conçu pour interconnecter des applications web et automatiser des tâches répétitives basées sur des événements, à l'image d'un Zapier ou d'un Make auto-hébergé.
 
 L'application expose une API capable de recevoir des flux massifs de données (via Webhooks), de valider les charges utiles, et d'exécuter des suites d'actions complexes (notifications, requêtes API tierces, transformations de données) sans jamais bloquer ou ralentir l'utilisateur final.
