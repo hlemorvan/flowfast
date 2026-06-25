@@ -6,9 +6,24 @@ on:
   pull_request:
     branches: [main]
 
+# Restreint les droits du token par défaut : le CI ne fait que lire le code.
+permissions:
+  contents: read
+
+# Optionnel : annule les runs périmés si tu pushes plusieurs fois d'affilée.
+# Retire ce bloc si tu préfères que chaque push aille au bout.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-typecheck-test:
     runs-on: ubuntu-latest
+    # Droits élargis pour que le rapport de tests puisse s'écrire (check + PR).
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
 
     steps:
       - name: Checkout
@@ -34,7 +49,15 @@ jobs:
           pytest -v \
             --cov=app \
             --cov-report=term-missing \
-            --cov-fail-under=90
+            --cov-fail-under=90 \
+            --junitxml=junit.xml
+
+      - name: Publier les résultats de tests
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: ${{ !cancelled() }}
+        with:
+          files: junit.xml
+          check_name: "Résultats des tests"
 
       - name: Vérifie que les migrations Alembic s'appliquent proprement
         env:
@@ -45,6 +68,10 @@ jobs:
 
   browser-tests:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
     # Job séparé : pytest-playwright (sync, garde une event loop sur le thread
     # principal pour toute la session) entre en conflit avec pytest-asyncio (strict)
     # dans une même session pytest - cf. pyproject.toml. Pas bloquant pour les autres
@@ -66,4 +93,11 @@ jobs:
         run: playwright install --with-deps chromium
 
       - name: Tests navigateur (dashboard /ui)
-        run: pytest -v -m browser tests/test_ui_browser.py
+        run: pytest -v -m browser tests/test_ui_browser.py --junitxml=junit-browser.xml
+
+      - name: Publier les résultats des tests navigateur
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: ${{ !cancelled() }}
+        with:
+          files: junit-browser.xml
+          check_name: "Résultats des tests navigateur"
