@@ -18,6 +18,9 @@ L'application expose une API capable de recevoir des flux massifs de données (v
 
 NOTE: Une documentation technique détaillée, chapitre par chapitre, vit dans link:documentation/master.adoc[`documentation/`] (architecture, modèle de données, moteur d'exécution du graphe, tests, Docker/CI, guide de validation, limites de scope assumées).
 
+.Dashboard `/ui` : un workflow multi-étapes avec branchement (graphe + historique d'exécution)
+image::docs/screenshots/dashboard.png[Dashboard FlowFast,800]
+
 == 1. À quoi sert ce projet ? (Cas d'usage)
 
 Dans une architecture web moderne, certaines tâches métiers sont lourdes et imprévisibles (appels d'API tierces lentes, génération de rapports, traitement de données volumineuses). Si une API classique gère ces tâches de manière synchrone, elle se sature rapidement, entraînant des lenteurs ou des pannes pour les utilisateurs.
